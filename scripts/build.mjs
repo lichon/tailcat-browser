@@ -2,6 +2,7 @@
 // Builds dist/: the js/wasm binary, wasm_exec.js, the static page,
 // and a pre-gzipped main.wasm.gz for the Node server to serve.
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -36,11 +37,16 @@ if (!fs.existsSync(wasmExec)) {
 }
 fs.copyFileSync(wasmExec, path.join(dist, "wasm_exec.js"));
 
-for (const name of ["index.html", "app.js", "style.css", "sw.js"]) {
-  fs.copyFileSync(path.join(web, name), path.join(dist, name));
-}
-
 const wasm = fs.readFileSync(path.join(dist, "main.wasm"));
+const wasmVersion = crypto.createHash("sha256").update(wasm).digest("hex").slice(0, 12);
+
+for (const name of ["index.html", "app.js", "style.css", "sw.js", "llms.txt"]) {
+  let data = fs.readFileSync(path.join(web, name));
+  if (name === "app.js") {
+    data = Buffer.from(data.toString("utf8").replaceAll("__WASM_VERSION__", wasmVersion));
+  }
+  fs.writeFileSync(path.join(dist, name), data);
+}
 const gz = zlib.gzipSync(wasm, { level: zlib.constants.Z_BEST_COMPRESSION });
 fs.writeFileSync(path.join(dist, "main.wasm.gz"), gz);
 // Cloudflare Workers Assets cap a single file at 25 MiB; the Worker serves

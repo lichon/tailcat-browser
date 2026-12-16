@@ -1,0 +1,33 @@
+# tailcat-browser
+
+> A browser-in-the-browser that opens a service on a tailcat endpoint through DERP. All requests from the embedded browser are hijacked by a service worker, proxied over the tailcat tunnel, and displayed in a full-window iframe.
+
+## Usage
+
+- Open `https://<host>?tc=<tailcat address>:<port>` to browse a target through its DERP relay.
+- Omit the port to default to `8080`.
+- Without a `tc` parameter, enter a `tc…:port` address in the centered search input.
+- The **Ping** button on the right side of the input tests the address through DERP and shows the round-trip latency.
+- The top-left settings gear configures the **DERP map URL** (default: `https://tailcat.dev/derpmap.json`); `?derp=` overrides it.
+- `?verbose` enables client logging in the browser console.
+
+## Endpoints
+
+- `/` — browser-in-the-browser UI
+- `/llms.txt` — this file
+- `/main.wasm` — tailcat Go client compiled for js/wasm
+- `/__derp/sw.js` — scoped service worker that tunnels embedded-browser requests
+
+## How it works
+
+- `wasm/main.go` exposes `tailcatPing({ addr, derpMapURL, verbose })` and `tailcatDial({ addr, derpMapURL, port, verbose })` for tailcat connectivity over DERP.
+- `web/sw.js` intercepts requests from the embedded iframe and forwards them to `web/app.js`, which performs HTTP over the tunnel and returns the response.
+- `web/app.js` also rewrites browser WebSocket URLs when a DERP map node specifies a custom `Endpoint` path (for example `/api/derp`).
+- Browsers cannot use UDP, so only DERP relays are used; direct tailcat paths and WebRTC media are not available.
+- Deployed as a Cloudflare Worker with Workers Assets; `worker/src/index.js` serves `/main.wasm` from the pre-gzipped asset.
+- DERP maps are fetched directly from the configured URL, so the map server must allow CORS.
+
+## Source
+
+- Repository: https://github.com/lichon/tailcat-browser
+- upstream tailcat: https://github.com/tailscale/tailcat

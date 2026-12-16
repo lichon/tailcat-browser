@@ -1,11 +1,12 @@
-// tailcat web: browse a service on the far end of a tailcat tunnel.
+// tailcat browser: browse a service on the far end of a tailcat tunnel.
 // Query param ?tc=<tailcat address>:<port> picks the target; the gear
 // popup configures the DERP map URL.
 
 const $ = (id) => document.getElementById(id);
 
 const DEFAULT_DERP = "https://tailcat.dev/derpmap.json";
-const STORAGE_KEY = "tailcat-web-config";
+const WASM_VERSION = "__WASM_VERSION__";
+const STORAGE_KEY = "tailcat-browser-config";
 const PREFIX = "/__derp/";
 const params = new URLSearchParams(location.search);
 const verbose = params.has("verbose");
@@ -78,6 +79,9 @@ window.tcDemo = {
   browseState: "idle",
   browseURL: null,
   browseError: null,
+  pingState: "idle",
+  pingResult: null,
+  pingError: null,
   errors: [],
 };
 window.addEventListener("error", (e) => window.tcDemo.errors.push(String(e.message)));
@@ -118,12 +122,6 @@ function validDerpURL(derp) {
   }
 }
 
-// derpProxyURL points the wasm client at our same-origin proxy, so a
-// configured DERP map does not need CORS headers.
-function derpProxyURL(derp) {
-  return new URL("/api/derpmap?url=" + encodeURIComponent(derp), location.href).toString();
-}
-
 const mapCache = new Map();
 
 function loadDERPMap(mapURL) {
@@ -149,7 +147,7 @@ function parseTC(raw) {
   const i = v.lastIndexOf(":");
   const addr = i < 0 ? v : v.slice(0, i);
   const portText = i < 0 ? "" : v.slice(i + 1);
-  const port = portText === "" ? 80 : Number(portText);
+  const port = portText === "" ? 8080 : Number(portText);
   if (!addr.startsWith("tc")) return null;
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { raw: `${addr}:${port}`, addr, port, targetURL: `http://127.0.0.1:${port}/` };
@@ -342,7 +340,7 @@ async function tunnelFetch(request) {
   if (!tcState) throw new Error("no target; use ?tc=<address>:<port>");
   const derp = currentDerp();
   if (!validDerpURL(derp)) throw new Error("invalid DERP map URL");
-  const mapURL = derpProxyURL(derp);
+  const mapURL = derp;
   const dm = await loadDERPMap(mapURL).catch(() => null);
   if (dm) registerEndpoints(dm);
   const res = await httpRequestOverTunnel({
@@ -388,6 +386,25 @@ function setSearchError(message) {
   el.textContent = message;
 }
 
+let toastTimer = 0;
+
+function showToast(message, kind) {
+  const el = $("toast");
+  clearTimeout(toastTimer);
+  if (!message) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  el.textContent = message;
+  el.className = `toast toast-${kind || "ok"}`;
+  el.hidden = false;
+  toastTimer = setTimeout(() => {
+    el.hidden = true;
+    el.textContent = "";
+  }, 4000);
+}
+
 function showSearch(error) {
   tcState = null;
   $("search-screen").hidden = false;
@@ -403,7 +420,54 @@ function showSearch(error) {
   window.tcDemo.browseURL = null;
   window.tcDemo.browseError = null;
   setSearchError(error);
+  showToast("");
   $("tc-input").focus();
+}
+
+async function pingAddress(tc) {
+  const derp = currentDerp();
+  if (!validDerpURL(derp)) throw new Error("Enter a valid DERP map URL in settings.");
+  await readyPromise;
+  if (typeof tailcatPing !== "function") throw new Error("WebAssembly not ready");
+  const dm = await loadDERPMap(derp).catch(() => null);
+  if (dm) registerEndpoints(dm);
+  return tailcatPing({ addr: tc.addr, derpMapURL: derp, verbose });
+}
+
+function pingMessage(res) {
+  const label = res.regionHost || (res.regionID ? `region ${res.regionID}` : "");
+  return `Ping ${Number(res.latencyMs).toFixed(1)} ms${label ? ` · ${label}` : ""}`;
+}
+
+function beginPingDemo() {
+  window.tcDemo.pingState = "loading";
+  window.tcDemo.pingResult = null;
+  window.tcDemo.pingError = null;
+}
+
+async function pingTarget() {
+  const tc = parseTC($("tc-input").value);
+  if (!tc) {
+    showToast("Enter a tailcat address (optional port, default 8080), e.g. tcpGFwWC…:8080", "error");
+    return;
+  }
+  setSearchError("");
+  showToast("Pinging…");
+  $("ping-btn").disabled = true;
+  beginPingDemo();
+  try {
+    const res = await pingAddress(tc);
+    showToast(pingMessage(res), "ok");
+    window.tcDemo.pingState = "ok";
+    window.tcDemo.pingResult = res;
+  } catch (err) {
+    const message = err?.message || String(err);
+    showToast(message, "error");
+    window.tcDemo.pingState = "error";
+    window.tcDemo.pingError = message;
+  } finally {
+    $("ping-btn").disabled = false;
+  }
 }
 
 async function startBrowse(tc) {
@@ -439,16 +503,41 @@ function finishBrowseError(message) {
   setSearchError(message);
 }
 
-$("search-form").addEventListener("submit", (e) => {
+$("ping-btn").addEventListener("click", pingTarget);
+
+$("tc-input").addEventListener("input", () => {
+  showToast("");
+});
+
+$("search-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const tc = parseTC($("tc-input").value);
   if (!tc) {
-    setSearchError("Enter a tailcat address (optional port, default 80), e.g. tcpGFwWC…:8080");
+    setSearchError("Enter a tailcat address (optional port, default 8080), e.g. tcpGFwWC…:8080");
     return;
   }
-  const u = new URL(location.href);
-  u.searchParams.set("tc", tc.raw);
-  location.assign(u.toString());
+  setSearchError("");
+  showToast("Pinging…");
+  $("browse-btn").disabled = true;
+  $("ping-btn").disabled = true;
+  beginPingDemo();
+  try {
+    const res = await pingAddress(tc);
+    showToast(pingMessage(res), "ok");
+    window.tcDemo.pingState = "ok";
+    window.tcDemo.pingResult = res;
+    const u = new URL(location.href);
+    u.searchParams.set("tc", tc.raw);
+    location.assign(u.toString());
+  } catch (err) {
+    const message = err?.message || String(err);
+    showToast(message, "error");
+    setSearchError(message);
+    window.tcDemo.pingState = "error";
+    window.tcDemo.pingError = message;
+    $("browse-btn").disabled = false;
+    $("ping-btn").disabled = false;
+  }
 });
 
 $("browser-frame").addEventListener("load", () => {
@@ -490,7 +579,8 @@ $("derp-url").addEventListener("change", () => {
 async function boot() {
   const ready = new Promise((resolve) => { globalThis.onTailcatReady = resolve; });
   const go = new Go();
-  const { instance } = await WebAssembly.instantiateStreaming(fetch("main.wasm"), go.importObject);
+  const wasmURL = "main.wasm" + (WASM_VERSION.startsWith("__") ? "" : `?v=${WASM_VERSION}`);
+  const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmURL), go.importObject);
   go.run(instance);
   await ready;
   window.tcDemo.ready = true;

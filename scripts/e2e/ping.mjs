@@ -91,7 +91,7 @@ function legacyAddress(serverPublic, regionID) {
 const chromeBin = findChrome();
 if (!chromeBin) fail("no Chrome/Chromium binary found (set CHROME_BIN)");
 
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), "tailcat-web-e2e-"));
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), "tailcat-browser-e2e-"));
 cleanupFns.push(() => fs.rmSync(profile, { recursive: true, force: true }));
 
 // --- Local DERP relay ---
@@ -137,6 +137,20 @@ const baseURL = await waitFor(
 ).catch((err) => fail(err.message));
 const demoPort = Number(new URL(baseURL).port);
 ok(`demo server at ${baseURL}`);
+const llms = await fetch(`${baseURL}/llms.txt`);
+if (!llms.ok) fail(`/llms.txt returned ${llms.status}`);
+const llmsText = await llms.text();
+if (!llmsText.startsWith("# tailcat-browser")) fail(`/llms.txt unexpected: ${llmsText.slice(0, 40)}`);
+ok("/llms.txt served at root");
+const appSource = await fetch(`${baseURL}/app.js`).then((r) => r.text());
+if (!/const WASM_VERSION = "[0-9a-f]{12}"/.test(appSource) || !appSource.includes("?v=${WASM_VERSION}")) {
+  fail("app.js missing versioned main.wasm URL");
+}
+const wasmHead = await fetch(`${baseURL}/main.wasm`, { method: "HEAD" });
+if (!wasmHead.headers.get("cache-control")?.includes("immutable")) {
+  fail(`main.wasm cache header unexpected: ${wasmHead.headers.get("cache-control")}`);
+}
+ok("main.wasm uses a versioned URL with immutable cache headers");
 
 // --- Second tunneled target: an HTML app that denies framing and
 // fetches root-relative URLs from inline script ---
@@ -294,6 +308,9 @@ function demoState() {
     browseState: tcDemo.browseState,
     browseURL: tcDemo.browseURL,
     browseError: tcDemo.browseError,
+    pingState: tcDemo.pingState,
+    pingResult: tcDemo.pingResult,
+    pingError: tcDemo.pingError,
     errors: tcDemo.errors,
   }) : null`);
 }
@@ -358,6 +375,27 @@ await evalJS(`(() => {
   inp.dispatchEvent(new Event("change", { bubbles: true }));
   document.getElementById("settings-btn").click();
 })()`);
+
+// --- Search submit pings before redirecting; a failed ping stays on search ---
+await evalJS(`(() => {
+  document.getElementById("tc-input").value = "tcnotvalid";
+  document.getElementById("search-form").requestSubmit();
+})()`);
+const failedPing = await waitForDemo(
+  (d) => d.pingState === "error",
+  10_000,
+  "failed pre-browse ping",
+);
+if (!/addr/i.test(failedPing.pingError)) fail(`unexpected pre-browse ping error: ${failedPing.pingError}`);
+const stayed = JSON.parse(await evalJS(`JSON.stringify({
+  tcParam: new URL(location.href).searchParams.get("tc"),
+  searchHidden: document.getElementById("search-screen").hidden,
+  disabled: document.getElementById("browse-btn").disabled,
+})`));
+if (stayed.tcParam) fail(`redirected despite failed ping: ${stayed.tcParam}`);
+if (stayed.searchHidden) fail("search screen hidden after failed ping");
+if (stayed.disabled) fail("browse button still disabled after failed ping");
+ok("search submit pings first and stays on search when the ping fails");
 
 // --- Scenario 2: ?tc=<addr>:<port> via centered input browses full-window ---
 const derpHitsBeforeBrowse = (await localStats()).derpHits;
@@ -458,7 +496,7 @@ await evalJS(`(() => {
   inp.value = ${JSON.stringify(mapBase + "/client-map.json")};
   inp.dispatchEvent(new Event("change", { bubbles: true }));
 })()`);
-const savedDerp = await evalJS(`JSON.parse(localStorage.getItem("tailcat-web-config") || "{}").derp`);
+const savedDerp = await evalJS(`JSON.parse(localStorage.getItem("tailcat-browser-config") || "{}").derp`);
 if (savedDerp !== mapBase + "/client-map.json") fail(`DERP map not saved to localStorage: ${savedDerp}`);
 const apiTextAfterMap = await evalJS(`document.getElementById("browser-frame").contentWindow.fetch("/hello").then((r) => r.text())`);
 if (apiTextAfterMap !== "tunneled-ok") fail(`iframe fetch after map change unexpected: ${JSON.stringify(apiTextAfterMap)}`);
@@ -468,10 +506,7 @@ if ((await localStats()).apiDerp <= apiDerpBefore) {
 ok("settings popup has only the DERP map input (no ping button); map change persisted and used /api/derp");
 
 // --- Scenario 5: tailcatPing legacy address and invalid address error ---
-const defaultMapProxy = new URL(
-  "/api/derpmap?url=" + encodeURIComponent(mapBase + "/default-map.json"),
-  baseURL,
-).toString();
+const defaultMapURL = mapBase + "/default-map.json";
 const parsedRes = spawnSync(tailcatBin, ["parse", listenAddr], { encoding: "utf8" });
 if (parsedRes.status !== 0) fail(`tailcat parse failed: ${parsedRes.stderr}`);
 const parsed = JSON.parse(parsedRes.stdout);
@@ -482,18 +517,57 @@ if (JSON.parse(reparsed.stdout).ServerDiscoPublic) fail("crafted legacy address 
 
 const legacyPing = JSON.parse(await evalJS(`tailcatPing({
   addr: ${JSON.stringify(legacyAddr)},
-  derpMapURL: ${JSON.stringify(defaultMapProxy)},
+  derpMapURL: ${JSON.stringify(defaultMapURL)},
 }).then((r) => JSON.stringify(r))`));
 if (!(legacyPing.latencyMs > 0)) fail(`legacy tailcatPing unexpected: ${JSON.stringify(legacyPing)}`);
 ok(`tailcatPing legacy address: ${legacyPing.latencyMs.toFixed(1)}ms`);
 
 const badPing = await evalJS(`tailcatPing({
   addr: "tcnotvalid",
-  derpMapURL: ${JSON.stringify(defaultMapProxy)},
+  derpMapURL: ${JSON.stringify(defaultMapURL)},
 }).then(() => "ok", (e) => String((e && e.message) || e))`);
 if (badPing === "ok") fail("invalid tailcat address unexpectedly succeeded");
 if (!/addr/i.test(badPing)) fail(`invalid address error unexpected: ${badPing}`);
 ok("invalid tailcat address rejected");
+
+// --- Scenario 6: Ping button in the search box pings through DERP ---
+await send("Page.navigate", {
+  url: `${baseURL}/?derp=${encodeURIComponent(mapBase + "/default-map.json")}`,
+}, sessionId);
+await waitForDemo((d) => d.ready && d.state === "search", 10_000, "search screen for ping button");
+const pingState = JSON.parse(await evalJS(`(() => {
+  const box = document.querySelector(".search-box");
+  const btn = document.getElementById("ping-btn");
+  const input = document.getElementById("tc-input");
+  input.value = ${JSON.stringify(listenAddr)};
+  const btnRect = btn.getBoundingClientRect().toJSON();
+  const boxRect = box.getBoundingClientRect().toJSON();
+  const inputRect = input.getBoundingClientRect().toJSON();
+  btn.click();
+  return JSON.stringify({ btnRect, boxRect, inputRect });
+})()`));
+if (pingState.btnRect.left < pingState.inputRect.right - 1 ||
+    pingState.btnRect.right > pingState.boxRect.right + 1) {
+  fail(`ping button not on the right side of the input: ${JSON.stringify(pingState)}`);
+}
+const pinged = await waitForDemo((d) => d.pingState === "ok" || d.pingState === "error", 10_000, "ping button result");
+if (pinged.pingState !== "ok") fail(`ping button failed: ${pinged.pingError}`);
+if (!(pinged.pingResult.latencyMs > 0)) fail(`ping button latency unexpected: ${JSON.stringify(pinged.pingResult)}`);
+const pingStatus = await evalJS(`JSON.stringify({
+  toast: (() => {
+    const el = document.getElementById("toast");
+    return { hidden: el.hidden, text: el.textContent, rect: el.getBoundingClientRect().toJSON() };
+  })(),
+  disabled: document.getElementById("ping-btn").disabled,
+  h: innerHeight,
+})`).then(JSON.parse);
+if (pingStatus.toast.hidden) fail(`ping toast not shown: ${JSON.stringify(pingStatus)}`);
+if (!/Ping \d/.test(pingStatus.toast.text)) fail(`ping toast text unexpected: ${JSON.stringify(pingStatus)}`);
+if (pingStatus.toast.rect.top < pingStatus.h / 2) {
+  fail(`ping toast not at bottom: ${JSON.stringify(pingStatus)}`);
+}
+if (pingStatus.disabled) fail("ping button still disabled after ping");
+ok(`ping button at input right side: ${pinged.pingResult.latencyMs.toFixed(1)}ms`);
 
 // --- Scenario 7: direct ?tc=<addr>:<port> URL param browses on load ---
 await send("Page.navigate", {
@@ -510,15 +584,15 @@ const directOut = await evalJS(`document.getElementById("browser-frame").content
 if (directOut !== "tunneled-ok") fail(`direct tc browse body unexpected: ${JSON.stringify(directOut)}`);
 ok("direct ?tc=<addr>:<port> URL param browsed target on load");
 
-// --- Scenario 8: ?tc without a port defaults to 80 ---
+// --- Scenario 8: ?tc without a port defaults to 8080 ---
 await send("Page.navigate", {
   url: `${baseURL}/?derp=${encodeURIComponent(mapBase + "/default-map.json")}&tc=${encodeURIComponent(listenAddr)}`,
 }, sessionId);
-const noPort = await waitForDemo((d) => d.ready && d.tc === `${listenAddr}:80`, 10_000, "tc without port");
-if (noPort.port !== 80) fail(`expected default port 80, got ${noPort.port}`);
-if (noPort.targetURL !== "http://127.0.0.1:80/") fail(`target URL unexpected: ${noPort.targetURL}`);
+const noPort = await waitForDemo((d) => d.ready && d.tc === `${listenAddr}:8080`, 10_000, "tc without port");
+if (noPort.port !== 8080) fail(`expected default port 8080, got ${noPort.port}`);
+if (noPort.targetURL !== "http://127.0.0.1:8080/") fail(`target URL unexpected: ${noPort.targetURL}`);
 if (noPort.errors.length) fail(`page errors on no-port tc load: ${noPort.errors.join("; ")}`);
-ok("tc param without a port defaults to port 80");
+ok("tc param without a port defaults to port 8080");
 
 const secs = ((Date.now() - t0) / 1000).toFixed(1);
 console.log(`${passed} passed in ${secs}s`);

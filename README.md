@@ -1,4 +1,4 @@
-# tailcat-web
+# tailcat-browser
 
 A browser-in-the-browser that opens a service on a [tailcat](https://github.com/tailscale/tailcat) endpoint through DERP. All requests from the embedded browser are hijacked by a service worker and sent through the tailcat tunnel.
 
@@ -17,7 +17,7 @@ pnpm start     # http://127.0.0.1:8080
 pnpm deploy    # build dist/, then wrangler deploy
 ```
 
-`wrangler.toml` deploys the `tailcat-web` Worker with Workers Assets from `dist/`. Workers Assets cap a file at 25 MiB, so `scripts/build.mjs` writes `.assetsignore` excluding the raw `main.wasm`; the Worker serves `/main.wasm` by inflating the pre-gzipped `main.wasm.gz` asset with `DecompressionStream` (Cloudflare strips a Worker-set `Content-Encoding`). `worker/src/index.js` also implements `/api/derpmap` and `/__derp/sw.js` like the local server.
+`wrangler.toml` deploys the `tailcat-browser` Worker with Workers Assets from `dist/`. Workers Assets cap a file at 25 MiB, so `scripts/build.mjs` writes `.assetsignore` excluding the raw `main.wasm`; the Worker serves `/main.wasm` by inflating the pre-gzipped `main.wasm.gz` asset with `DecompressionStream` (Cloudflare strips a Worker-set `Content-Encoding`). `worker/src/index.js` also implements `/__derp/sw.js` like the local server.
 
 Open the page with a target:
 
@@ -25,9 +25,9 @@ Open the page with a target:
 http://127.0.0.1:8080/?tc=<tailcat address>:<port>
 ```
 
-`tc` is the `tc…` address printed by `tailcat serve` followed by the port to reach on that endpoint, e.g. `?tc=tcpGFwWC…:8080` (omit the port to default to 80). The target `http://127.0.0.1:<port>/` is then shown in a full-window iframe. Without a `tc` param, the page shows a centered search-style input where the same `tc…:port` value can be entered; submitting navigates the same tab to `?tc=…` and opens the browser.
+`tc` is the `tc…` address printed by `tailcat serve` followed by the port to reach on that endpoint, e.g. `?tc=tcpGFwWC…:8080` (omit the port to default to 8080). The target `http://127.0.0.1:<port>/` is then shown in a full-window iframe. Without a `tc` param, the page shows a centered search-style input where the same `tc…:port` value can be entered; submitting navigates the same tab to `?tc=…` and opens the browser. A **Ping** button on the right side of the input pings the address through its DERP relay and shows the latency.
 
-A settings gear sits at the top-left. Its popup configures the **DERP map URL** only (default `https://tailcat.dev/derpmap.json`, saved in `localStorage`; `?derp=` still overrides it).
+A settings gear sits at the top-left. Its popup configures the **DERP map URL** only (default `https://tailcat.dev/derpmap.json`, saved in `localStorage`; `?derp=` still overrides it). The map is fetched directly, so a custom map must send CORS headers.
 
 Get a test endpoint:
 
@@ -74,7 +74,7 @@ Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDis
 
 ### Dev server endpoint
 
-- `/api/derpmap?url=…` — same-origin DERP map proxy (forwards `Tailcat-Mode: client`), so configured maps need no CORS headers.
+- `/llms.txt` — LLM-friendly project summary.
 
 ## How it works
 
@@ -82,7 +82,7 @@ Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDis
 - `web/sw.js` is a service worker scoped to `/__derp/`. It intercepts every request from the embedded browser iframe, asks the page to perform the HTTP request over the tunnel, and returns the response. It strips framing headers (`X-Frame-Options`, CSP) and rewrites HTML with a `<base>` tag, root-relative URLs, and an injected shim that routes root-relative `fetch`/`XMLHttpRequest` calls through the proxy.
 - `web/app.js` handles the `?tc=` route, the search screen, the settings popup, the general HTTP-over-tunnel client (chunked and content-length bodies, redirects, request bodies), and the service worker message bridge.
 - `web/app.js` wraps the browser `WebSocket` constructor so a map node's `Endpoint` path replaces tailcat's `/derp`.
-- `scripts/serve.mjs` serves `dist/` and `/api/derpmap`.
+- `scripts/serve.mjs` serves `dist/`.
 - `web/` is plain HTML/CSS/JS; no frontend build step.
 - Browsers have no UDP, so tailcat can only use DERP relays there; direct paths are never established. WebRTC media from proxied pages cannot traverse this HTTP proxy.
 

@@ -1,4 +1,4 @@
-# tailcat web demo
+# tailcat browser demo
 
 A browser demo that pings a tailcat endpoint through DERP, with the DERP map URL configurable.
 
@@ -219,7 +219,7 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
 
 ## Follow-up: Cloudflare Workers deploy
 
-- Added `wrangler.toml` (worker `tailcat-web`, Workers Assets from
+- Added `wrangler.toml` (worker `tailcat-browser`, Workers Assets from
   `dist/`), `worker/src/index.js` (static assets plus `/main.wasm` from the gzipped asset via
   `DecompressionStream`, `/api/derpmap`, `/hello`, `/__derp/sw.js`, `/ws/rpc`), a `deploy`
   script, and a `dist/.assetsignore` excluding raw `main.wasm` (33.5 MB > 25 MiB asset cap).
