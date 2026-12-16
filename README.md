@@ -1,4 +1,4 @@
-# tailcat-browser
+# tailcat browser
 
 A browser-in-the-browser that opens a service on a [tailcat](https://github.com/tailscale/tailcat) endpoint through DERP. All requests from the embedded browser are hijacked by a service worker and sent through the tailcat tunnel.
 
@@ -86,14 +86,6 @@ Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDis
 - `web/` is plain HTML/CSS/JS; no frontend build step.
 - Browsers have no UDP, so tailcat can only use DERP relays there; direct paths are never established. WebRTC media from proxied pages cannot traverse this HTTP proxy.
 
-## Test
-
-```bash
-pnpm test:e2e
-```
-
-Runs fully locally: starts a local DERP relay (`scripts/e2e/localderp`, WebSocket DERP at `/derp` and `/api/derp` over a self-signed cert), a real `tailcat serve` endpoint fixed to its region forwarding two ports, the demo server, a second tunneled HTML target, and headless Chrome over CDP. It checks the centered search screen and top-left settings icon with the official default DERP map, browsing via `tc…:port` in the input and directly via `?tc=`, full-window iframe sizing, stripped `X-Frame-Options` and rewrites for root-relative CSS/fetches, `Origin` set to the tunneled target origin, DERP connection reuse for an iframe API request, the settings popup (DERP map input only, no ping button) and a map change using the `Endpoint: "/api/derp"` path, a legacy v0.2.0 address ping, and an invalid address error. Needs Go, the `tailcat` CLI on `PATH` (or `TAILCAT_BIN`), and Chrome/Chromium (or `CHROME_BIN`).
-
 ## Layout
 
 | Path | Purpose |
@@ -102,5 +94,3 @@ Runs fully locally: starts a local DERP relay (`scripts/e2e/localderp`, WebSocke
 | `web/` | Page, styles, service worker, and browser logic |
 | `scripts/build.mjs` | Builds `dist/` (wasm, `wasm_exec.js`, page, gzip) |
 | `scripts/serve.mjs` | Static server and DERP map proxy |
-| `scripts/e2e/ping.mjs` | Headless-browser e2e check |
-| `scripts/e2e/localderp/main.go` | Local DERP relay and maps used by the e2e check |
