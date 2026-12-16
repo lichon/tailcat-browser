@@ -1,4 +1,4 @@
-module github.com/lichon/tailcat-web
+module github.com/lichon/tailcat-browser
 
 go 1.27.4
 

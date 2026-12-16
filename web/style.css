@@ -174,6 +174,22 @@ button:disabled {
 
 .search-box input:focus-visible { box-shadow: none; }
 
+.search-ping {
+  flex: none;
+  height: 38px;
+  padding: 0 0.85rem;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.search-ping:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
 .search-go {
   flex: none;
   display: grid;
@@ -208,6 +224,26 @@ button:disabled {
   border: 0;
   background: var(--input-bg);
 }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  z-index: 200;
+  max-width: min(32rem, calc(100vw - 32px));
+  padding: 0.6rem 0.9rem;
+  font-size: 0.85rem;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  transform: translateX(-50%);
+}
+
+.toast-ok { color: var(--ok-text); }
+
+.toast-error { color: var(--err-text); }
 
 .loading {
   position: fixed;

@@ -1,40 +1,6 @@
-// Cloudflare Worker for tailcat-web. Serves the static page from ./dist
-// (Workers Assets) and implements /api/derpmap, /main.wasm (from the
-// pre-gzipped asset) and /__derp/sw.js.
-
-const json = (value, status = 200) =>
-  new Response(JSON.stringify(value), {
-    status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-  });
-
-async function proxyDerpMap(url) {
-  const raw = url.searchParams.get("url") || "";
-  let target;
-  try {
-    target = new URL(raw);
-    if (target.protocol !== "http:" && target.protocol !== "https:") throw new Error();
-  } catch {
-    return json({ error: "invalid url query parameter" }, 400);
-  }
-  try {
-    const upstream = await fetch(target, {
-      headers: { "Tailcat-Mode": "client", Accept: "application/json" },
-      redirect: "follow",
-      signal: AbortSignal.timeout(15_000),
-    });
-    const body = await upstream.arrayBuffer();
-    return new Response(body, {
-      status: upstream.status,
-      headers: {
-        "Content-Type": upstream.headers.get("content-type") || "application/json",
-        "Cache-Control": "no-store",
-      },
-    });
-  } catch (err) {
-    return json({ error: `fetching ${target.href}: ${err.message}` }, 502);
-  }
-}
+// Cloudflare Worker for tailcat-browser. Serves the static page from ./dist
+// (Workers Assets) and implements /main.wasm (from the pre-gzipped asset)
+// and /__derp/sw.js.
 
 async function serveWasm(request, env) {
   const asset = await env.ASSETS.fetch(
@@ -50,7 +16,7 @@ async function serveWasm(request, env) {
   // pre-gzipped asset here and let the edge handle transport encoding.
   const headers = new Headers();
   headers.set("Content-Type", "application/wasm");
-  headers.set("Cache-Control", "no-store");
+  headers.set("Cache-Control", "public, max-age=31536000, immutable");
   if (request.method === "HEAD") return new Response(null, { status: 200, headers });
   const body = asset.body.pipeThrough(new DecompressionStream("gzip"));
   return new Response(body, { status: 200, headers });
@@ -75,11 +41,6 @@ export default {
       headers.set("Cache-Control", "no-store");
       return new Response(method === "HEAD" ? null : asset.body, { status: asset.status, headers });
     }
-    if (url.pathname === "/api/derpmap") {
-      if (method !== "GET" && method !== "HEAD") return methodNotAllowed();
-      return proxyDerpMap(url);
-    }
-
     return new Response("not found\n", {
       status: 404,
       headers: { "Content-Type": "text/plain" },

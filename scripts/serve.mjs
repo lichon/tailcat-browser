@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Serves dist/ and proxies the configured DERP map at /api/derpmap?url=...
+// Serves dist/
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -20,6 +20,7 @@ const STATIC = {
   "/index.html": ["index.html", "text/html; charset=utf-8"],
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
+  "/llms.txt": ["llms.txt", "text/plain; charset=utf-8"],
   "/wasm_exec.js": ["wasm_exec.js", "text/javascript; charset=utf-8"],
   "/__derp/sw.js": ["sw.js", "text/javascript; charset=utf-8"],
 };
@@ -41,35 +42,6 @@ function sendFile(res, file, headers) {
   fs.createReadStream(file).on("error", () => res.destroy()).pipe(res);
 }
 
-async function proxyDerpMap(req, res, url) {
-  const raw = url.searchParams.get("url") || "";
-  let target;
-  try {
-    target = new URL(raw);
-    if (target.protocol !== "http:" && target.protocol !== "https:") throw new Error();
-  } catch {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "invalid url query parameter" }));
-    return;
-  }
-  try {
-    const upstream = await fetch(target, {
-      headers: { "Tailcat-Mode": "client", Accept: "application/json" },
-      redirect: "follow",
-      signal: AbortSignal.timeout(15_000),
-    });
-    const body = Buffer.from(await upstream.arrayBuffer());
-    res.writeHead(upstream.status, {
-      "Content-Type": upstream.headers.get("content-type") || "application/json",
-      "Cache-Control": "no-store",
-    });
-    res.end(body);
-  } catch (err) {
-    res.writeHead(502, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: `fetching ${target.href}: ${err.message}` }));
-  }
-}
-
 const server = http.createServer((req, res) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "text/plain" });
@@ -77,11 +49,6 @@ const server = http.createServer((req, res) => {
     return;
   }
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-
-  if (url.pathname === "/api/derpmap") {
-    proxyDerpMap(req, res, url);
-    return;
-  }
 
   const entry = STATIC[url.pathname];
   if (entry) {
@@ -98,7 +65,7 @@ const server = http.createServer((req, res) => {
     const headers = {
       "Content-Type": "application/wasm",
       Vary: "Accept-Encoding",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "public, max-age=31536000, immutable",
       "X-Uncompressed-Size": String(wasmSizes.plain),
       "X-Compressed-Size": String(useGz ? wasmSizes.gz : wasmSizes.plain),
     };
