@@ -1,8 +1,6 @@
 #!/usr/bin/env node
-// Serves dist/, proxies the configured DERP map at /api/derpmap?url=...,
-// and exposes a JSON-RPC 2.0 endpoint over WebSocket at /ws/rpc.
+// Serves dist/ and proxies the configured DERP map at /api/derpmap?url=...
 import http from "node:http";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,165 +70,6 @@ async function proxyDerpMap(req, res, url) {
   }
 }
 
-// --- /ws/rpc: JSON-RPC 2.0 over WebSocket ---
-
-const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const WS_MAX_MESSAGE = 1 << 20;
-const BAD_UPGRADE = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-const NOT_FOUND = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-
-function rpcOne(msg) {
-  const isObject = msg !== null && typeof msg === "object" && !Array.isArray(msg);
-  const hasID = isObject && Object.hasOwn(msg, "id");
-  const id = hasID ? msg.id : null;
-  if (!isObject || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-    return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } };
-  }
-  if (!hasID) return null; // notification
-  if (msg.method === "get") {
-    const p = msg.params;
-    const valid = p !== null && typeof p === "object" && !Array.isArray(p) &&
-      typeof p.path === "string" && Object.hasOwn(p, "body");
-    if (!valid) {
-      return { jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Invalid params" } };
-    }
-    return { jsonrpc: "2.0", id: msg.id, result: "ok" };
-  }
-  return { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } };
-}
-
-function rpcResponse(msg) {
-  if (Array.isArray(msg)) {
-    if (msg.length === 0) {
-      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
-    }
-    const out = msg.map(rpcOne).filter((r) => r !== null);
-    return out.length ? out : null;
-  }
-  return rpcOne(msg);
-}
-
-function wsEncodeFrame(opcode, payload) {
-  const len = payload.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.from([0x80 | opcode, len]);
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x80 | opcode;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x80 | opcode;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  return Buffer.concat([header, payload]);
-}
-
-function handleWebSocket(socket, head) {
-  let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
-  let fragments = [];
-  let messageOpcode = 0;
-
-  const send = (opcode, payload) => {
-    if (!socket.destroyed && socket.writable) socket.write(wsEncodeFrame(opcode, payload));
-  };
-  const sendJSON = (obj) => send(0x1, Buffer.from(JSON.stringify(obj)));
-  const close = (code) => {
-    const payload = Buffer.alloc(2);
-    payload.writeUInt16BE(code, 0);
-    send(0x8, payload);
-    socket.end();
-  };
-
-  function onMessage(opcode, payload) {
-    if (opcode !== 0x1) {
-      close(1003);
-      return;
-    }
-    let msg;
-    try {
-      msg = JSON.parse(payload.toString("utf8"));
-    } catch {
-      sendJSON({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
-      return;
-    }
-    const reply = rpcResponse(msg);
-    if (reply !== null && reply !== undefined) sendJSON(reply);
-  }
-
-  function drain() {
-    while (buf.length >= 2) {
-      const b0 = buf[0];
-      const b1 = buf[1];
-      const fin = (b0 & 0x80) !== 0;
-      const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
-      let len = b1 & 0x7f;
-      let off = 2;
-      if (len === 126) {
-        if (buf.length < 4) return;
-        len = buf.readUInt16BE(2);
-        off = 4;
-      } else if (len === 127) {
-        if (buf.length < 10) return;
-        const big = buf.readBigUInt64BE(2);
-        if (big > BigInt(WS_MAX_MESSAGE)) return close(1009);
-        len = Number(big);
-        off = 10;
-      }
-      if (len > WS_MAX_MESSAGE) return close(1009);
-      let mask = null;
-      if (masked) {
-        if (buf.length < off + 4) return;
-        mask = buf.subarray(off, off + 4);
-        off += 4;
-      }
-      if (buf.length < off + len) return;
-      const payload = Buffer.from(buf.subarray(off, off + len));
-      buf = buf.subarray(off + len);
-      if (mask) {
-        for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3];
-      }
-
-      if (opcode === 0x8) return close(1000);
-      if (opcode === 0x9) { send(0xa, payload); continue; }
-      if (opcode === 0xa) continue;
-      if (opcode === 0x0) {
-        if (!messageOpcode) return close(1002);
-        fragments.push(payload);
-        if (fin) {
-          const whole = Buffer.concat(fragments);
-          const op = messageOpcode;
-          fragments = [];
-          messageOpcode = 0;
-          onMessage(op, whole);
-        }
-        continue;
-      }
-      if (opcode === 0x1 || opcode === 0x2) {
-        if (!fin) {
-          messageOpcode = opcode;
-          fragments = [payload];
-          continue;
-        }
-        onMessage(opcode, payload);
-        continue;
-      }
-      return close(1002);
-    }
-  }
-
-  socket.on("data", (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
-    drain();
-  });
-  socket.on("error", () => {});
-  drain();
-}
-
 const server = http.createServer((req, res) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "text/plain" });
@@ -241,22 +80,6 @@ const server = http.createServer((req, res) => {
 
   if (url.pathname === "/api/derpmap") {
     proxyDerpMap(req, res, url);
-    return;
-  }
-
-  if (url.pathname === "/hello") {
-    res.writeHead(200, {
-      "Content-Type": "text/plain; charset=utf-8",
-      "Content-Length": "2",
-      "Cache-Control": "no-store",
-    });
-    res.end(req.method === "HEAD" ? undefined : "ok");
-    return;
-  }
-
-  if (url.pathname === "/ws/rpc") {
-    res.writeHead(426, { "Content-Type": "text/plain", Upgrade: "websocket" });
-    res.end("websocket upgrade required\n");
     return;
   }
 
@@ -286,35 +109,6 @@ const server = http.createServer((req, res) => {
 
   res.writeHead(404, { "Content-Type": "text/plain" });
   res.end("not found\n");
-});
-
-server.on("upgrade", (req, socket, head) => {
-  socket.on("error", () => {});
-  let url;
-  try {
-    url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-  } catch {
-    socket.end(BAD_UPGRADE);
-    return;
-  }
-  if (url.pathname !== "/ws/rpc") {
-    socket.end(NOT_FOUND);
-    return;
-  }
-  const key = req.headers["sec-websocket-key"];
-  if (String(req.headers.upgrade || "").toLowerCase() !== "websocket" ||
-      typeof key !== "string" || !key || req.headers["sec-websocket-version"] !== "13") {
-    socket.end(BAD_UPGRADE);
-    return;
-  }
-  const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
-  socket.write(
-    "HTTP/1.1 101 Switching Protocols\r\n" +
-    "Upgrade: websocket\r\n" +
-    "Connection: Upgrade\r\n" +
-    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-  );
-  handleWebSocket(socket, head);
 });
 
 server.listen(port, host, () => {

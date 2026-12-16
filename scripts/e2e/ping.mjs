@@ -179,38 +179,6 @@ await new Promise((resolve) => targetServer.listen(0, "127.0.0.1", resolve));
 const targetPort = targetServer.address().port;
 cleanupFns.push(() => targetServer.close());
 
-// Direct check of the dev server's JSON-RPC WebSocket endpoint.
-{
-  const rpcWS = new WebSocket(`ws://127.0.0.1:${demoPort}/ws/rpc`);
-  await new Promise((resolve, reject) => {
-    rpcWS.addEventListener("open", resolve, { once: true });
-    rpcWS.addEventListener("error", () => reject(new Error("ws/rpc connect failed")), { once: true });
-  }).catch((err) => fail(err.message));
-  const reply = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timed out waiting for /ws/rpc reply")), 3000);
-    rpcWS.addEventListener("message", (ev) => {
-      clearTimeout(timer);
-      resolve(JSON.parse(ev.data));
-    }, { once: true });
-    rpcWS.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "get", params: { path: "/", body: null } }));
-  }).catch((err) => fail(err.message));
-  rpcWS.close();
-  if (reply.jsonrpc !== "2.0" || reply.id !== 1 || reply.result !== "ok") {
-    fail(`/ws/rpc reply unexpected: ${JSON.stringify(reply)}`);
-  }
-  ok("dev server /ws/rpc answers JSON-RPC get with ok");
-}
-
-// Direct check of /hello.
-{
-  const resp = await fetch(`http://127.0.0.1:${demoPort}/hello`);
-  const body = await resp.text();
-  if (resp.status !== 200 || body !== "ok") {
-    fail(`/hello returned ${resp.status} ${JSON.stringify(body)}`);
-  }
-  ok("dev server /hello returns ok");
-}
-
 // --- Real tailcat endpoint fixed to the local relay's region 1,
 // forwarding the demo server's port ---
 const tailcatBin = process.env.TAILCAT_BIN || "tailcat";
