@@ -229,3 +229,8 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
 - Deployed via `pnpm exec wrangler deploy`. Verified live: `/`, `/hello`,
   `/api/derpmap`, `/ws/rpc`, wasm boots in headless Chrome, and the deployed page browsed a
   local target through a real `tailcat serve` + `tailcat.dev` DERP in the full-window iframe.
+
+## Follow-up: remove /hello and /ws/rpc endpoints
+
+- Removed `/hello` and `/ws/rpc` (and the WebSocket/JSON-RPC server code) from both
+  `scripts/serve.mjs` and `worker/src/index.js`; e2e dropped the direct server checks.

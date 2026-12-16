@@ -72,10 +72,8 @@ The page fetches the map before using it and rewrites the browser WebSocket URL 
 
 Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDiscoPublic`); upstream tailcat v0.8 rejects them with `legacy tailcat address lacks a separate disco key`. Those versions used the raw bytes of the node public key as the disco public key, so the demo detects the missing key, derives it the same way, and re-encodes the address before pinging (`wasm/main.go`). Such addresses also carry no pre-shared key, which current tailcat clients still accept. For full features, run an updated server and use its newly printed address.
 
-### Dev server endpoints
+### Dev server endpoint
 
-- `/hello` — `200` `text/plain` body `ok`.
-- `/ws/rpc` — WebSocket JSON-RPC 2.0 endpoint (method `get` with `{"path":"/","body":null}` returns `"ok"`), used by the e2e check.
 - `/api/derpmap?url=…` — same-origin DERP map proxy (forwards `Tailcat-Mode: client`), so configured maps need no CORS headers.
 
 ## How it works
@@ -84,7 +82,7 @@ Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDis
 - `web/sw.js` is a service worker scoped to `/__derp/`. It intercepts every request from the embedded browser iframe, asks the page to perform the HTTP request over the tunnel, and returns the response. It strips framing headers (`X-Frame-Options`, CSP) and rewrites HTML with a `<base>` tag, root-relative URLs, and an injected shim that routes root-relative `fetch`/`XMLHttpRequest` calls through the proxy.
 - `web/app.js` handles the `?tc=` route, the search screen, the settings popup, the general HTTP-over-tunnel client (chunked and content-length bodies, redirects, request bodies), and the service worker message bridge.
 - `web/app.js` wraps the browser `WebSocket` constructor so a map node's `Endpoint` path replaces tailcat's `/derp`.
-- `scripts/serve.mjs` serves `dist/`, `/api/derpmap`, `/hello`, and `/ws/rpc`.
+- `scripts/serve.mjs` serves `dist/` and `/api/derpmap`.
 - `web/` is plain HTML/CSS/JS; no frontend build step.
 - Browsers have no UDP, so tailcat can only use DERP relays there; direct paths are never established. WebRTC media from proxied pages cannot traverse this HTTP proxy.
 
@@ -103,6 +101,6 @@ Runs fully locally: starts a local DERP relay (`scripts/e2e/localderp`, WebSocke
 | `wasm/main.go` | js/wasm entrypoint: `tailcatPing`, `tailcatDial` |
 | `web/` | Page, styles, service worker, and browser logic |
 | `scripts/build.mjs` | Builds `dist/` (wasm, `wasm_exec.js`, page, gzip) |
-| `scripts/serve.mjs` | Static server, DERP map proxy, `/hello`, `/ws/rpc` |
+| `scripts/serve.mjs` | Static server and DERP map proxy |
 | `scripts/e2e/ping.mjs` | Headless-browser e2e check |
 | `scripts/e2e/localderp/main.go` | Local DERP relay and maps used by the e2e check |
