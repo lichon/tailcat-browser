@@ -1,0 +1,516 @@
+// tailcat web: browse a service on the far end of a tailcat tunnel.
+// Query param ?tc=<tailcat address>:<port> picks the target; the gear
+// popup configures the DERP map URL.
+
+const $ = (id) => document.getElementById(id);
+
+const DEFAULT_DERP = "https://tailcat.dev/derpmap.json";
+const STORAGE_KEY = "tailcat-web-config";
+const PREFIX = "/__derp/";
+const params = new URLSearchParams(location.search);
+const verbose = params.has("verbose");
+
+// A derpmap.json node may override the DERP URL path with "Endpoint"
+// (e.g. "/api/derp"). tailcat's Go client always dials /derp, so the
+// map is fetched before use and the browser WebSocket URL is rewritten
+// for nodes that set an endpoint path.
+const endpointByHost = new Map();
+const NativeWebSocket = globalThis.WebSocket;
+
+function endpointPath(node) {
+  for (const p of [node.Endpoint, node.Path, node.URI]) {
+    if (typeof p === "string" && p.trim()) {
+      const path = p.trim();
+      return path.startsWith("/") ? path : "/" + path;
+    }
+  }
+  return null;
+}
+
+function registerEndpoints(dm) {
+  endpointByHost.clear();
+  for (const region of Object.values(dm?.Regions || {})) {
+    for (const node of region?.Nodes || []) {
+      const path = endpointPath(node || {});
+      if (!path || !node.HostName) continue;
+      const port = node.DERPPort && node.DERPPort !== 443 ? `:${node.DERPPort}` : "";
+      try {
+        const host = new URL(`https://${node.HostName}${port}`).host.toLowerCase();
+        endpointByHost.set(host, path);
+      } catch {}
+    }
+  }
+}
+
+function rewriteWebSocketURL(url) {
+  try {
+    const u = new URL(String(url));
+    if (u.pathname !== "/derp") return url;
+    const path = endpointByHost.get(u.host.toLowerCase());
+    if (!path) return url;
+    u.pathname = path;
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+function TailcatWebSocket(url, protocols) {
+  const rewritten = rewriteWebSocketURL(url);
+  if (protocols === undefined || protocols === null) {
+    return new NativeWebSocket(rewritten);
+  }
+  return new NativeWebSocket(rewritten, protocols);
+}
+TailcatWebSocket.prototype = NativeWebSocket.prototype;
+for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
+  Object.defineProperty(TailcatWebSocket, k, { value: NativeWebSocket[k] });
+}
+globalThis.WebSocket = TailcatWebSocket;
+
+window.tcDemo = {
+  ready: false,
+  state: "loading",
+  tc: null,
+  addr: null,
+  port: null,
+  targetURL: null,
+  browseState: "idle",
+  browseURL: null,
+  browseError: null,
+  errors: [],
+};
+window.addEventListener("error", (e) => window.tcDemo.errors.push(String(e.message)));
+window.addEventListener("unhandledrejection", (e) => window.tcDemo.errors.push(String(e.reason)));
+
+let resolveReady;
+const readyPromise = new Promise((resolve) => { resolveReady = resolve; });
+
+// --- Config ---
+
+function loadSavedConfig() {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function saveConfig(derp) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ derp }));
+  } catch {}
+}
+
+const saved = loadSavedConfig();
+$("derp-url").value = params.get("derp") || saved.derp || DEFAULT_DERP;
+
+function currentDerp() {
+  return $("derp-url").value.trim();
+}
+
+function validDerpURL(derp) {
+  try {
+    const u = new URL(derp);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+// derpProxyURL points the wasm client at our same-origin proxy, so a
+// configured DERP map does not need CORS headers.
+function derpProxyURL(derp) {
+  return new URL("/api/derpmap?url=" + encodeURIComponent(derp), location.href).toString();
+}
+
+const mapCache = new Map();
+
+function loadDERPMap(mapURL) {
+  if (!mapCache.has(mapURL)) {
+    const p = fetch(mapURL).then((resp) => {
+      if (!resp.ok) throw new Error(`DERP map: ${resp.status}`);
+      return resp.json();
+    }).catch((err) => {
+      mapCache.delete(mapURL);
+      throw err;
+    });
+    mapCache.set(mapURL, p);
+  }
+  return mapCache.get(mapURL);
+}
+
+// --- Target (?tc=<address>:<port>) ---
+
+let tcState = null;
+
+function parseTC(raw) {
+  const v = String(raw || "").trim();
+  const i = v.lastIndexOf(":");
+  const addr = i < 0 ? v : v.slice(0, i);
+  const portText = i < 0 ? "" : v.slice(i + 1);
+  const port = portText === "" ? 80 : Number(portText);
+  if (!addr.startsWith("tc")) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { raw: `${addr}:${port}`, addr, port, targetURL: `http://127.0.0.1:${port}/` };
+}
+
+// --- HTTP over the tailcat tunnel ---
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+}
+
+function concatAll(parts) {
+  let total = 0;
+  for (const part of parts) total += part.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const part of parts) {
+    out.set(part, off);
+    off += part.length;
+  }
+  return out;
+}
+
+function indexOfBytes(haystack, needle) {
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+class TunnelReader {
+  constructor(conn) {
+    this.conn = conn;
+    this.buf = new Uint8Array(0);
+    this.eof = false;
+  }
+
+  async fill() {
+    if (this.eof) return false;
+    const chunk = await this.conn.read();
+    if (chunk === null) {
+      this.eof = true;
+      return false;
+    }
+    this.buf = concatBytes(this.buf, chunk);
+    return true;
+  }
+
+  async readExactly(n) {
+    while (this.buf.length < n) {
+      if (!(await this.fill())) throw new Error("tunnel connection closed");
+    }
+    const out = this.buf.slice(0, n);
+    this.buf = this.buf.slice(n);
+    return out;
+  }
+
+  async readUntil(needle) {
+    while (true) {
+      const idx = indexOfBytes(this.buf, needle);
+      if (idx >= 0) {
+        const end = idx + needle.length;
+        const out = this.buf.slice(0, end);
+        this.buf = this.buf.slice(end);
+        return out;
+      }
+      if (!(await this.fill())) throw new Error("tunnel connection closed");
+    }
+  }
+}
+
+async function readLine(reader) {
+  const raw = await reader.readUntil(new Uint8Array([13, 10]));
+  return textDecoder.decode(raw.slice(0, -2));
+}
+
+async function readResponseOverTunnel(conn) {
+  const reader = new TunnelReader(conn);
+  const head = textDecoder.decode(await reader.readUntil(new Uint8Array([13, 10, 13, 10])));
+  const lines = head.split("\r\n");
+  const match = /^HTTP\/1\.[01] (\d{3})(?: (.*))?$/.exec(lines[0]);
+  if (!match) throw new Error(`unexpected HTTP response: ${lines[0]}`);
+  const headers = new Map();
+  for (const line of lines.slice(1)) {
+    const idx = line.indexOf(":");
+    if (idx > 0) headers.set(line.slice(0, idx).trim().toLowerCase(), line.slice(idx + 1).trim());
+  }
+  let body;
+  if ((headers.get("transfer-encoding") || "").toLowerCase().includes("chunked")) {
+    const parts = [];
+    while (true) {
+      const line = await readLine(reader);
+      const size = parseInt(line.split(";")[0].trim(), 16);
+      if (!Number.isFinite(size)) throw new Error(`bad chunk size: ${line}`);
+      if (size === 0) {
+        while ((await readLine(reader)) !== "") {}
+        break;
+      }
+      parts.push(await reader.readExactly(size));
+      await reader.readExactly(2);
+    }
+    body = concatAll(parts);
+  } else {
+    const contentLength = headers.get("content-length");
+    if (contentLength !== undefined && /^\d+$/.test(contentLength)) {
+      body = await reader.readExactly(Number(contentLength));
+    } else {
+      while (await reader.fill()) {}
+      body = reader.buf;
+    }
+  }
+  return { status: Number(match[1]), statusText: match[2] || "", headers, body };
+}
+
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+
+async function httpRequestOverTunnel({ derpMapURL, addr, url, method = "GET", headers = [], body = null }) {
+  let currentURL = new URL(url).toString();
+  let currentMethod = method;
+  let currentBody = body;
+  for (let redirects = 0; ; redirects++) {
+    const u = new URL(currentURL);
+    const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+    const conn = await tailcatDial({ addr, derpMapURL, port, verbose });
+    let res;
+    try {
+      let head = `${currentMethod} ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\n` +
+        `Connection: close\r\nAccept-Encoding: identity\r\n`;
+      for (const [name, value] of headers) {
+        const lower = name.toLowerCase();
+        if (["host", "connection", "accept-encoding", "content-length", "origin"].includes(lower)) continue;
+        head += `${name}: ${value}\r\n`;
+      }
+      const hasBody = currentBody && currentBody.length > 0;
+      if (hasBody) head += `Content-Length: ${currentBody.length}\r\n`;
+      head += "\r\n";
+      await conn.write(textEncoder.encode(head));
+      if (hasBody) await conn.write(currentBody);
+      res = await readResponseOverTunnel(conn);
+    } finally {
+      conn.close();
+    }
+    const location = res.headers.get("location");
+    if (REDIRECT_STATUS.has(res.status) && location) {
+      if (redirects >= 5) throw new Error("too many redirects");
+      currentURL = new URL(location, currentURL).toString();
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
+        currentMethod = "GET";
+        currentBody = null;
+      }
+      continue;
+    }
+    return {
+      status: res.status,
+      statusText: res.statusText,
+      headers: [...res.headers],
+      body: res.body,
+      url: currentURL,
+    };
+  }
+}
+
+// --- Service worker bridge ---
+
+async function ensureBrowserServiceWorker() {
+  if (!("serviceWorker" in navigator)) throw new Error("Service workers are not available");
+  const reg = await navigator.serviceWorker.register(PREFIX + "sw.js", { scope: PREFIX });
+  const worker = reg.active || reg.waiting || reg.installing;
+  if (worker && worker.state !== "activated") {
+    await new Promise((resolve, reject) => {
+      worker.addEventListener("statechange", () => {
+        if (worker.state === "activated") resolve();
+        else if (worker.state === "redundant") reject(new Error("service worker failed to activate"));
+      });
+    });
+  }
+}
+
+async function tunnelFetch(request) {
+  await readyPromise;
+  if (!tcState) throw new Error("no target; use ?tc=<address>:<port>");
+  const derp = currentDerp();
+  if (!validDerpURL(derp)) throw new Error("invalid DERP map URL");
+  const mapURL = derpProxyURL(derp);
+  const dm = await loadDERPMap(mapURL).catch(() => null);
+  if (dm) registerEndpoints(dm);
+  const res = await httpRequestOverTunnel({
+    derpMapURL: mapURL,
+    addr: tcState.addr,
+    url: request.url,
+    method: request.method,
+    headers: request.headers || [],
+    body: request.body || null,
+  });
+  return {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+    body: res.body,
+    url: res.url,
+  };
+}
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || msg.type !== "tunnel-fetch") return;
+    const port = event.ports[0];
+    if (!port) return;
+    tunnelFetch(msg.request).then(
+      (res) => port.postMessage(res),
+      (err) => port.postMessage({ error: err?.message || String(err) }),
+    );
+  });
+}
+
+// --- Search / browse UI ---
+
+function setSearchError(message) {
+  const el = $("search-error");
+  if (!message) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = message;
+}
+
+function showSearch(error) {
+  tcState = null;
+  $("search-screen").hidden = false;
+  $("browser-frame").hidden = true;
+  $("loading").hidden = true;
+  $("browser-frame").src = "about:blank";
+  window.tcDemo.state = "search";
+  window.tcDemo.tc = null;
+  window.tcDemo.addr = null;
+  window.tcDemo.port = null;
+  window.tcDemo.targetURL = null;
+  window.tcDemo.browseState = "idle";
+  window.tcDemo.browseURL = null;
+  window.tcDemo.browseError = null;
+  setSearchError(error);
+  $("tc-input").focus();
+}
+
+async function startBrowse(tc) {
+  tcState = tc;
+  window.tcDemo.tc = tc.raw;
+  window.tcDemo.addr = tc.addr;
+  window.tcDemo.port = tc.port;
+  window.tcDemo.targetURL = tc.targetURL;
+  window.tcDemo.state = "browsing";
+  window.tcDemo.browseState = "loading";
+  window.tcDemo.browseURL = tc.targetURL;
+  window.tcDemo.browseError = null;
+  $("search-screen").hidden = true;
+  $("browser-frame").hidden = false;
+  $("loading").hidden = false;
+  try {
+    await ensureBrowserServiceWorker();
+  } catch (err) {
+    finishBrowseError(err?.message || String(err));
+    return;
+  }
+  $("browser-frame").src = PREFIX + tc.targetURL;
+}
+
+function finishBrowseError(message) {
+  $("loading").hidden = true;
+  $("browser-frame").hidden = true;
+  $("search-screen").hidden = false;
+  $("tc-input").value = tcState ? tcState.raw : "";
+  window.tcDemo.browseState = "error";
+  window.tcDemo.browseError = message;
+  window.tcDemo.state = "search";
+  setSearchError(message);
+}
+
+$("search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const tc = parseTC($("tc-input").value);
+  if (!tc) {
+    setSearchError("Enter a tailcat address (optional port, default 80), e.g. tcpGFwWC…:8080");
+    return;
+  }
+  const u = new URL(location.href);
+  u.searchParams.set("tc", tc.raw);
+  location.assign(u.toString());
+});
+
+$("browser-frame").addEventListener("load", () => {
+  if (window.tcDemo.browseState !== "loading") return;
+  $("loading").hidden = true;
+  window.tcDemo.browseState = "ok";
+  window.tcDemo.state = "browsing";
+});
+
+// --- Settings popup ---
+
+function setPopup(open) {
+  $("settings-popup").hidden = !open;
+  $("settings-btn").setAttribute("aria-expanded", String(open));
+}
+
+$("settings-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  setPopup($("settings-popup").hidden);
+});
+
+document.addEventListener("click", (e) => {
+  if ($("settings-popup").hidden) return;
+  if ($("settings-popup").contains(e.target) || $("settings-btn").contains(e.target)) return;
+  setPopup(false);
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") setPopup(false);
+});
+
+$("derp-url").addEventListener("change", () => {
+  const derp = currentDerp();
+  if (validDerpURL(derp)) saveConfig(derp);
+});
+
+// --- Boot the wasm module ---
+
+async function boot() {
+  const ready = new Promise((resolve) => { globalThis.onTailcatReady = resolve; });
+  const go = new Go();
+  const { instance } = await WebAssembly.instantiateStreaming(fetch("main.wasm"), go.importObject);
+  go.run(instance);
+  await ready;
+  window.tcDemo.ready = true;
+  resolveReady();
+}
+
+boot().catch((err) => {
+  window.tcDemo.errors.push(String(err));
+  window.tcDemo.state = "error";
+  resolveReady();
+  if (!$("search-screen").hidden) setSearchError("Failed to load WebAssembly.");
+});
+
+// --- Initial route ---
+
+const initialTC = parseTC(params.get("tc") || "");
+if (initialTC) {
+  startBrowse(initialTC);
+} else {
+  const rawTC = params.get("tc");
+  $("tc-input").value = rawTC || "";
+  showSearch(rawTC ? "Invalid tc parameter. Use tc=<address>:<port>." : "");
+}
