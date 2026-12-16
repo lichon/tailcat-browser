@@ -7,9 +7,13 @@ const $ = (id) => document.getElementById(id);
 const DEFAULT_DERP = "https://tailcat.dev/derpmap.json";
 const WASM_VERSION = "__WASM_VERSION__";
 const STORAGE_KEY = "tailcat-browser-config";
+const HISTORY_KEY = "tailcat-browser-history";
+const HISTORY_LIMIT = 20;
+const DEFAULT_TITLE = "tailcat browser";
 const PREFIX = "/__derp/";
 const params = new URLSearchParams(location.search);
 const verbose = params.has("verbose");
+const DEFAULT_ICON = $("page-icon").getAttribute("href");
 
 // A derpmap.json node may override the DERP URL path with "Endpoint"
 // (e.g. "/api/derp"). tailcat's Go client always dials /derp, so the
@@ -130,6 +134,109 @@ function saveConfig(derp) {
 
 const saved = loadSavedConfig();
 $("derp-url").value = params.get("derp") || saved.derp || DEFAULT_DERP;
+
+// --- Browse history ---
+
+function loadHistory() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((entry) => entry && typeof entry.tc === "string" && entry.tc)
+      .map((entry) => ({
+        tc: entry.tc,
+        title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : entry.tc,
+        updatedAt: Number(entry.updatedAt) || 0,
+      }))
+      .slice(0, HISTORY_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+let historyEntries = loadHistory();
+
+function saveHistory() {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(historyEntries));
+  } catch {}
+}
+
+function closeHistory() {
+  const el = $("search-history");
+  el.replaceChildren();
+  el.hidden = true;
+}
+
+function removeHistory(tcRaw) {
+  historyEntries = historyEntries.filter((entry) => entry.tc !== tcRaw);
+  saveHistory();
+}
+
+function rememberHistory(tcRaw, title) {
+  const cleanTitle = String(title || "").trim() || tcRaw;
+  historyEntries = [
+    { tc: tcRaw, title: cleanTitle, updatedAt: Date.now() },
+    ...historyEntries.filter((entry) => entry.tc !== tcRaw),
+  ].slice(0, HISTORY_LIMIT);
+  saveHistory();
+  renderHistory();
+}
+
+function renderHistory() {
+  const el = $("search-history");
+  if ($("search-screen").hidden) {
+    closeHistory();
+    return;
+  }
+  const query = $("tc-input").value.trim().toLowerCase();
+  const items = historyEntries.filter((entry) =>
+    !query || entry.tc.toLowerCase().includes(query) || entry.title.toLowerCase().includes(query),
+  );
+  if (!items.length) {
+    closeHistory();
+    return;
+  }
+  el.replaceChildren();
+  for (const entry of items) {
+    const row = document.createElement("div");
+    row.className = "history-item";
+    row.setAttribute("role", "option");
+
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "history-go";
+    const title = document.createElement("span");
+    title.className = "history-title";
+    title.textContent = entry.title;
+    const addr = document.createElement("span");
+    addr.className = "history-addr";
+    addr.textContent = entry.tc;
+    go.append(title, addr);
+    go.addEventListener("click", () => {
+      $("tc-input").value = entry.tc;
+      closeHistory();
+      $("search-form").requestSubmit();
+    });
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "history-del";
+    del.setAttribute("aria-label", `Remove ${entry.tc}`);
+    del.title = "Remove from history";
+    del.textContent = "×";
+    del.addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeHistory(entry.tc);
+      renderHistory();
+      $("tc-input").focus();
+    });
+
+    row.append(go, del);
+    el.append(row);
+  }
+  el.hidden = false;
+}
 
 function currentDerp() {
   return $("derp-url").value.trim();
@@ -428,12 +535,87 @@ function showToast(message, kind) {
   }, 4000);
 }
 
+let metadataSeq = 0;
+let metadataTimer = 0;
+let lastIconKey = "";
+
+function resetPageMetadata() {
+  metadataSeq++;
+  clearTimeout(metadataTimer);
+  lastIconKey = "";
+  document.title = DEFAULT_TITLE;
+  $("page-icon").href = DEFAULT_ICON;
+}
+
+function targetURLFromProxied(href) {
+  try {
+    const u = new URL(href, location.href);
+    if (u.pathname.startsWith(PREFIX)) return u.pathname.slice(PREFIX.length) + u.search;
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+function readBlobAsDataURL(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error || new Error("icon read failed"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function applyPageMetadata() {
+  if ($("browser-frame").hidden || !tcState) return;
+  const seq = ++metadataSeq;
+  const doc = $("browser-frame").contentDocument;
+  if (!doc) return;
+  const title = (doc.title || "").trim();
+  document.title = title || tcState.raw;
+  rememberHistory(tcState.raw, title || tcState.raw);
+
+  const link = doc.querySelector('link[rel~="icon" i]') || doc.querySelector('link[rel="shortcut icon" i]');
+  if (!link) {
+    lastIconKey = "";
+    if (seq === metadataSeq) $("page-icon").href = DEFAULT_ICON;
+    return;
+  }
+  const rawHref = link.getAttribute("href") || "";
+  const iconKey = `${link.href || ""}\u0000${rawHref}`;
+  if (iconKey === lastIconKey) return;
+
+  let iconHref = DEFAULT_ICON;
+  if (rawHref.startsWith("data:")) {
+    iconHref = rawHref;
+  } else if (link.href) {
+    const targetURL = targetURLFromProxied(link.href);
+    try {
+      if (targetURL && new URL(targetURL).origin === new URL(tcState.targetURL).origin) {
+        const res = await tunnelFetch({ url: targetURL, method: "GET", headers: [] });
+        if (res && res.status >= 200 && res.status < 300 && res.body && res.body.length) {
+          const headers = res.headers || [];
+          const contentType = (headers.find(([name]) => name.toLowerCase() === "content-type") || [])[1] || "image/x-icon";
+          iconHref = await readBlobAsDataURL(new Blob([res.body], { type: contentType }));
+        }
+      }
+    } catch {}
+  }
+  if (seq === metadataSeq) {
+    lastIconKey = iconKey;
+    $("page-icon").href = iconHref;
+  }
+}
+
 function showSearch(error) {
   tcState = null;
   $("search-screen").hidden = false;
+  $("settings-btn").hidden = false;
   $("browser-frame").hidden = true;
   $("loading").hidden = true;
   $("browser-frame").src = "about:blank";
+  resetPageMetadata();
+  closeHistory();
   window.tcDemo.state = "search";
   window.tcDemo.tc = null;
   window.tcDemo.addr = null;
@@ -444,6 +626,7 @@ function showSearch(error) {
   window.tcDemo.browseError = null;
   setSearchError(error);
   showToast("");
+  renderHistory();
   $("tc-input").focus();
 }
 
@@ -495,6 +678,9 @@ async function pingTarget() {
 
 async function startBrowse(tc) {
   tcState = tc;
+  $("settings-btn").hidden = true;
+  setPopup(false);
+  closeHistory();
   window.tcDemo.tc = tc.raw;
   window.tcDemo.addr = tc.addr;
   window.tcDemo.port = tc.port;
@@ -519,6 +705,9 @@ function finishBrowseError(message) {
   $("loading").hidden = true;
   $("browser-frame").hidden = true;
   $("search-screen").hidden = false;
+  $("settings-btn").hidden = false;
+  resetPageMetadata();
+  closeHistory();
   $("tc-input").value = tcState ? tcState.raw : "";
   window.tcDemo.browseState = "error";
   window.tcDemo.browseError = message;
@@ -530,7 +719,10 @@ $("ping-btn").addEventListener("click", pingTarget);
 
 $("tc-input").addEventListener("input", () => {
   showToast("");
+  renderHistory();
 });
+
+$("tc-input").addEventListener("focus", renderHistory);
 
 $("search-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -539,6 +731,7 @@ $("search-form").addEventListener("submit", async (e) => {
     setSearchError("Enter a tailcat address (optional port, default 8080), e.g. tcpGFwWC…:8080");
     return;
   }
+  closeHistory();
   setSearchError("");
   showToast("Pinging…");
   $("browse-btn").disabled = true;
@@ -564,10 +757,18 @@ $("search-form").addEventListener("submit", async (e) => {
 });
 
 $("browser-frame").addEventListener("load", () => {
-  if (window.tcDemo.browseState !== "loading") return;
-  $("loading").hidden = true;
-  window.tcDemo.browseState = "ok";
-  window.tcDemo.state = "browsing";
+  if ($("browser-frame").hidden || !tcState) return;
+  if (window.tcDemo.browseState === "loading") {
+    $("loading").hidden = true;
+    window.tcDemo.browseState = "ok";
+    window.tcDemo.state = "browsing";
+  }
+  $("settings-btn").hidden = true;
+  clearTimeout(metadataTimer);
+  applyPageMetadata();
+  metadataTimer = setTimeout(() => {
+    if (!$("browser-frame").hidden && tcState) applyPageMetadata();
+  }, 3000);
 });
 
 // --- Settings popup ---
@@ -583,13 +784,19 @@ $("settings-btn").addEventListener("click", (e) => {
 });
 
 document.addEventListener("click", (e) => {
+  if (!$("search-history").hidden && !$("search-history").contains(e.target) && e.target !== $("tc-input")) {
+    closeHistory();
+  }
   if ($("settings-popup").hidden) return;
   if ($("settings-popup").contains(e.target) || $("settings-btn").contains(e.target)) return;
   setPopup(false);
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") setPopup(false);
+  if (e.key === "Escape") {
+    setPopup(false);
+    closeHistory();
+  }
 });
 
 $("derp-url").addEventListener("change", () => {
