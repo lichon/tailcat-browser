@@ -286,7 +286,7 @@ async function httpRequestOverTunnel({ derpMapURL, addr, url, method = "GET", he
     let res;
     try {
       let head = `${currentMethod} ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\n` +
-        `Connection: close\r\nAccept-Encoding: identity\r\n`;
+        `Origin: ${u.origin}\r\nConnection: close\r\nAccept-Encoding: identity\r\n`;
       for (const [name, value] of headers) {
         const lower = name.toLowerCase();
         if (["host", "connection", "accept-encoding", "content-length", "origin"].includes(lower)) continue;

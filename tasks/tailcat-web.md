@@ -216,6 +216,7 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
 - `web/app.js`: `parseTC` treats a missing (or empty) port as 80; normalized `tc` becomes
   `<addr>:80` and target is `http://127.0.0.1:80/`. Placeholder/error text mention optional port.
 - E2E scenario checks `?tc=<addr>` yields port 80 and the expected target URL: 12/12 pass.
+
 ## Follow-up: Cloudflare Workers deploy
 
 - Added `wrangler.toml` (worker `tailcat-web`, Workers Assets from
@@ -234,3 +235,7 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
 
 - Removed `/hello` and `/ws/rpc` (and the WebSocket/JSON-RPC server code) from both
   `scripts/serve.mjs` and `worker/src/index.js`; e2e dropped the direct server checks.
+
+## Follow-up: tunneled Origin header
+- `web/app.js`: tunneled HTTP requests now send `Origin: <request URL origin>` (e.g. `http://127.0.0.1:<port>`) instead of stripping the browser Origin.
+- e2e asserts the tunneled target receives its own origin; README updated.
