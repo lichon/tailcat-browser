@@ -568,6 +568,8 @@ if (pingStatus.toast.rect.top < pingStatus.h / 2) {
 }
 if (pingStatus.disabled) fail("ping button still disabled after ping");
 ok(`ping button at input right side: ${pinged.pingResult.latencyMs.toFixed(1)}ms`);
+if ((await localStats()).probeHits !== 0) fail("wasm client sent /derp/probe requests");
+ok("wasm client sent no /derp/probe requests");
 
 // --- Scenario 7: direct ?tc=<addr>:<port> URL param browses on load ---
 await send("Page.navigate", {

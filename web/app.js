@@ -69,6 +69,28 @@ for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
 }
 globalThis.WebSocket = TailcatWebSocket;
 
+// The wasm client's netcheck probes /derp/probe (and /derp/latency-check)
+// for DERP region latency. Browsers already know their relay through the
+// DERP map, so keep those probe requests off the network.
+const NativeFetch = globalThis.fetch.bind(globalThis);
+
+function isDerpProbeRequest(input) {
+  try {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const path = new URL(raw, location.href).pathname;
+    return path.endsWith("/derp/probe") || path.endsWith("/derp/latency-check");
+  } catch {
+    return false;
+  }
+}
+
+globalThis.fetch = function (input, init) {
+  if (isDerpProbeRequest(input)) {
+    return Promise.resolve(new Response(null, { status: 404 }));
+  }
+  return NativeFetch(input, init);
+};
+
 window.tcDemo = {
   ready: false,
   state: "loading",
@@ -273,14 +295,14 @@ async function readResponseOverTunnel(conn) {
 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
-async function httpRequestOverTunnel({ derpMapURL, addr, url, method = "GET", headers = [], body = null }) {
+async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = "GET", headers = [], body = null }) {
   let currentURL = new URL(url).toString();
   let currentMethod = method;
   let currentBody = body;
   for (let redirects = 0; ; redirects++) {
     const u = new URL(currentURL);
     const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
-    const conn = await tailcatDial({ addr, derpMapURL, port, verbose });
+    const conn = await tailcatDial({ addr, derpMapURL, derpMap, port, verbose });
     let res;
     try {
       let head = `${currentMethod} ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\n` +
@@ -345,6 +367,7 @@ async function tunnelFetch(request) {
   if (dm) registerEndpoints(dm);
   const res = await httpRequestOverTunnel({
     derpMapURL: mapURL,
+    derpMap: dm,
     addr: tcState.addr,
     url: request.url,
     method: request.method,
@@ -431,7 +454,7 @@ async function pingAddress(tc) {
   if (typeof tailcatPing !== "function") throw new Error("WebAssembly not ready");
   const dm = await loadDERPMap(derp).catch(() => null);
   if (dm) registerEndpoints(dm);
-  return tailcatPing({ addr: tc.addr, derpMapURL: derp, verbose });
+  return tailcatPing({ addr: tc.addr, derpMapURL: derp, derpMap: dm, verbose });
 }
 
 function pingMessage(res) {
