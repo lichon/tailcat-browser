@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -33,13 +34,21 @@ func main() {
 
 	var apiHits atomic.Int64
 	var derpHits atomic.Int64
+	var probeHits atomic.Int64
 	mux := http.NewServeMux()
+	recordProbe := func(path string) {
+		if strings.HasSuffix(path, "/derp/probe") || strings.HasSuffix(path, "/derp/latency-check") {
+			probeHits.Add(1)
+		}
+	}
 	mux.Handle("/derp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		derpHits.Add(1)
+		recordProbe(r.URL.Path)
 		wsHandler.ServeHTTP(w, r)
 	}))
 	mux.Handle("/api/derp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		apiHits.Add(1)
+		recordProbe(r.URL.Path)
 		wsHandler.ServeHTTP(w, r)
 	}))
 
@@ -91,7 +100,7 @@ func main() {
 	})
 	mapMux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]int64{"apiDerp": apiHits.Load(), "derpHits": derpHits.Load()})
+		json.NewEncoder(w).Encode(map[string]int64{"apiDerp": apiHits.Load(), "derpHits": derpHits.Load(), "probeHits": probeHits.Load()})
 	})
 	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

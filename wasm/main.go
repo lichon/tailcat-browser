@@ -57,6 +57,37 @@ func parseClientAddr(addr string) (tailcat.Addr, tailcat.ConnInfo, error) {
 	return clientAddr, ci, nil
 }
 
+// providedDERPMap lets the page pass the already-fetched DERP map JSON to
+// the wasm client, so the Go client does not fetch it a second time.
+type providedDERPMap struct {
+	url  string
+	data []byte
+}
+
+func (c *providedDERPMap) Get(url string) ([]byte, string, time.Time, bool) {
+	if url != c.url || len(c.data) == 0 {
+		return nil, "", time.Time{}, false
+	}
+	return c.data, "", time.Now(), true
+}
+
+func (c *providedDERPMap) Put(string, []byte, string) error { return nil }
+
+func optDERPMapCache(opts js.Value, derpMapURL string) tailcat.DERPMapCache {
+	if derpMapURL == "" {
+		return nil
+	}
+	v := opts.Get("derpMap")
+	if v.Type() != js.TypeObject {
+		return nil
+	}
+	data := js.Global().Get("JSON").Call("stringify", v).String()
+	if data == "" || data == "{}" {
+		return nil
+	}
+	return &providedDERPMap{url: derpMapURL, data: []byte(data)}
+}
+
 func optLogf(v js.Value) func(string, ...any) {
 	if v.Get("verbose").Truthy() {
 		return log.Printf
@@ -107,9 +138,10 @@ func tailcatPing(this js.Value, args []js.Value) any {
 		}
 
 		cl := &tailcat.Client{
-			Server:     clientAddr,
-			DERPMapURL: derpMapURL,
-			Logf:       optLogf(opts),
+			Server:       clientAddr,
+			DERPMapURL:   derpMapURL,
+			DERPMapCache: optDERPMapCache(opts, derpMapURL),
+			Logf:         optLogf(opts),
 		}
 		defer cl.Close()
 
@@ -171,7 +203,7 @@ func tailcatDial(this js.Value, args []js.Value) any {
 		if err != nil {
 			return nil, err
 		}
-		q := getSharedDialClient(clientAddr, derpMapURL, optLogf(opts))
+		q := getSharedDialClient(clientAddr, derpMapURL, optDERPMapCache(opts, derpMapURL), optLogf(opts))
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		if !q.ready.Load() {
@@ -203,7 +235,7 @@ var (
 	dialClients   = map[string]*dialClient{}
 )
 
-func getSharedDialClient(addr tailcat.Addr, derpMapURL string, logf func(string, ...any)) *dialClient {
+func getSharedDialClient(addr tailcat.Addr, derpMapURL string, derpMapCache tailcat.DERPMapCache, logf func(string, ...any)) *dialClient {
 	cacheKey := string(addr) + "\x00" + derpMapURL
 	dialClientsMu.Lock()
 	defer dialClientsMu.Unlock()
@@ -212,10 +244,11 @@ func getSharedDialClient(addr tailcat.Addr, derpMapURL string, logf func(string,
 	}
 	q := &dialClient{
 		cl: &tailcat.Client{
-			Server:     addr,
-			Key:        key.NewNode(),
-			DERPMapURL: derpMapURL,
-			Logf:       logf,
+			Server:       addr,
+			Key:          key.NewNode(),
+			DERPMapURL:   derpMapURL,
+			DERPMapCache: derpMapCache,
+			Logf:         logf,
 		},
 	}
 	dialClients[cacheKey] = q
