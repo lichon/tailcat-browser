@@ -393,7 +393,7 @@ while (Date.now() < browseDeadline) {
       });
     })()`);
     const s = JSON.parse(raw);
-    if (s.browseState === "ok" && s.out === "tunneled-ok" && s.color === "rgb(1, 2, 3)" && s.origin === "none") {
+    if (s.browseState === "ok" && s.out === "tunneled-ok" && s.color === "rgb(1, 2, 3)" && s.origin === `http://127.0.0.1:${targetPort}`) {
       browsed = s;
       break;
     }
