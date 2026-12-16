@@ -216,3 +216,16 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
 - `web/app.js`: `parseTC` treats a missing (or empty) port as 80; normalized `tc` becomes
   `<addr>:80` and target is `http://127.0.0.1:80/`. Placeholder/error text mention optional port.
 - E2E scenario checks `?tc=<addr>` yields port 80 and the expected target URL: 12/12 pass.
+## Follow-up: Cloudflare Workers deploy
+
+- Added `wrangler.toml` (worker `tailcat-web`, Workers Assets from
+  `dist/`), `worker/src/index.js` (static assets plus `/main.wasm` from the gzipped asset via
+  `DecompressionStream`, `/api/derpmap`, `/hello`, `/__derp/sw.js`, `/ws/rpc`), a `deploy`
+  script, and a `dist/.assetsignore` excluding raw `main.wasm` (33.5 MB > 25 MiB asset cap).
+- First deploy served `main.wasm.gz` with `Content-Encoding: gzip`, but Cloudflare strips a
+  Worker-set `Content-Encoding`, so browsers got gzip bytes as wasm (`CompileError`). Switched
+  to inflating the gzip asset in the Worker; Cloudflare then re-compresses with zstd/br for
+  clients automatically.
+- Deployed via `pnpm exec wrangler deploy`. Verified live: `/`, `/hello`,
+  `/api/derpmap`, `/ws/rpc`, wasm boots in headless Chrome, and the deployed page browsed a
+  local target through a real `tailcat serve` + `tailcat.dev` DERP in the full-window iframe.
