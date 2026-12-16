@@ -11,6 +11,14 @@ pnpm start     # http://127.0.0.1:8080
 
 `pnpm dev` builds and starts the server in one step. The server prints its URL on startup; pass `--port` / `--host` to override the defaults (`127.0.0.1:8080`).
 
+### Cloudflare Workers deploy
+
+```bash
+pnpm deploy    # build dist/, then wrangler deploy
+```
+
+`wrangler.toml` deploys the `tailcat-web` Worker with Workers Assets from `dist/`. Workers Assets cap a file at 25 MiB, so `scripts/build.mjs` writes `.assetsignore` excluding the raw `main.wasm`; the Worker serves `/main.wasm` by inflating the pre-gzipped `main.wasm.gz` asset with `DecompressionStream` (Cloudflare strips a Worker-set `Content-Encoding`). `worker/src/index.js` also implements `/api/derpmap` and `/__derp/sw.js` like the local server.
+
 Open the page with a target:
 
 ```

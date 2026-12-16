@@ -43,6 +43,9 @@ for (const name of ["index.html", "app.js", "style.css", "sw.js"]) {
 const wasm = fs.readFileSync(path.join(dist, "main.wasm"));
 const gz = zlib.gzipSync(wasm, { level: zlib.constants.Z_BEST_COMPRESSION });
 fs.writeFileSync(path.join(dist, "main.wasm.gz"), gz);
+// Cloudflare Workers Assets cap a single file at 25 MiB; the Worker serves
+// /main.wasm from the pre-gzipped asset instead of uploading the raw wasm.
+fs.writeFileSync(path.join(dist, ".assetsignore"), "main.wasm\n");
 
 const mb = (n) => (n / (1 << 20)).toFixed(1) + " MB";
 console.log(`built dist in ${((Date.now() - t0) / 1000).toFixed(1)}s: main.wasm ${mb(wasm.length)}, gzip ${mb(gz.length)}`);
