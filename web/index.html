@@ -22,10 +22,15 @@
 <main id="search-screen" class="search-screen" hidden>
   <form id="search-form" class="search-form" novalidate>
     <div class="search-box">
-      <svg class="search-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="11" cy="11" r="7"/>
-        <path d="m20 20-3.5-3.5"/>
-      </svg>
+      <button id="search-icon-btn" class="search-icon" type="button" aria-label="Focus input">
+        <svg id="search-icon-magnify" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/>
+          <path d="m20 20-3.5-3.5"/>
+        </svg>
+        <svg id="search-icon-clear" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+          <path d="M18 6 6 18M6 6l12 12"/>
+        </svg>
+      </button>
       <input id="tc-input" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="tc…[:port]" aria-label="Tailcat address and port">
       <button id="ping-btn" class="search-ping" type="button">Ping</button>
       <button id="browse-btn" class="search-go" type="submit" aria-label="Browse">
@@ -35,7 +40,6 @@
       </button>
     </div>
     <div id="search-history" class="search-history" role="listbox" aria-label="Recent connections" hidden></div>
-    <p id="search-error" class="search-error" role="alert" hidden></p>
   </form>
 </main>
 

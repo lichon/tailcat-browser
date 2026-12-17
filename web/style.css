@@ -159,8 +159,15 @@ button:disabled {
 
 .search-icon {
   flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
   color: var(--muted);
+  background: transparent;
+  border: 0;
 }
+
+.search-icon:hover { color: var(--text); }
 
 .search-box input {
   flex: 1 1 auto;
@@ -205,13 +212,6 @@ button:disabled {
 }
 
 .search-go:hover { background: var(--accent-hover); }
-
-.search-error {
-  margin: 0.75rem 0 0;
-  font-size: 0.85rem;
-  color: var(--err-text);
-  text-align: center;
-}
 
 .search-history {
   position: absolute;
@@ -310,10 +310,11 @@ button:disabled {
   left: 50%;
   bottom: 24px;
   z-index: 200;
-  max-width: min(32rem, calc(100vw - 32px));
+  max-width: 50vw;
   padding: 0.6rem 0.9rem;
   font-size: 0.85rem;
   color: var(--text);
+  text-align: center;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 10px;
