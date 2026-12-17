@@ -133,7 +133,8 @@ function saveConfig(derp) {
 }
 
 const saved = loadSavedConfig();
-$("derp-url").value = params.get("derp") || saved.derp || DEFAULT_DERP;
+let derpURL = params.get("derp") || saved.derp || DEFAULT_DERP;
+$("derp-url").value = derpURL;
 
 // --- Browse history ---
 
@@ -239,7 +240,7 @@ function renderHistory() {
 }
 
 function currentDerp() {
-  return $("derp-url").value.trim();
+  return derpURL;
 }
 
 function validDerpURL(derp) {
@@ -505,17 +506,6 @@ if ("serviceWorker" in navigator) {
 
 // --- Search / browse UI ---
 
-function setSearchError(message) {
-  const el = $("search-error");
-  if (!message) {
-    el.hidden = true;
-    el.textContent = "";
-    return;
-  }
-  el.hidden = false;
-  el.textContent = message;
-}
-
 let toastTimer = 0;
 
 function showToast(message, kind) {
@@ -624,8 +614,7 @@ function showSearch(error) {
   window.tcDemo.browseState = "idle";
   window.tcDemo.browseURL = null;
   window.tcDemo.browseError = null;
-  setSearchError(error);
-  showToast("");
+  showToast(error, "error");
   renderHistory();
   $("tc-input").focus();
 }
@@ -657,7 +646,6 @@ async function pingTarget() {
     showToast("Enter a tailcat address (optional port, default 8080), e.g. tcpGFwWC…:8080", "error");
     return;
   }
-  setSearchError("");
   showToast("Pinging…");
   $("ping-btn").disabled = true;
   beginPingDemo();
@@ -709,17 +697,36 @@ function finishBrowseError(message) {
   resetPageMetadata();
   closeHistory();
   $("tc-input").value = tcState ? tcState.raw : "";
+  updateSearchIcon();
   window.tcDemo.browseState = "error";
   window.tcDemo.browseError = message;
   window.tcDemo.state = "search";
-  setSearchError(message);
+  showToast(message, "error");
 }
 
 $("ping-btn").addEventListener("click", pingTarget);
 
+function updateSearchIcon() {
+  const filled = $("tc-input").value.length > 0;
+  $("search-icon-magnify").hidden = filled;
+  $("search-icon-clear").hidden = !filled;
+  $("search-icon-btn").setAttribute("aria-label", filled ? "Clear input" : "Focus input");
+}
+
+$("search-icon-btn").addEventListener("click", () => {
+  if ($("tc-input").value) {
+    $("tc-input").value = "";
+    showToast("");
+    renderHistory();
+    updateSearchIcon();
+  }
+  $("tc-input").focus();
+});
+
 $("tc-input").addEventListener("input", () => {
   showToast("");
   renderHistory();
+  updateSearchIcon();
 });
 
 $("tc-input").addEventListener("focus", renderHistory);
@@ -728,11 +735,10 @@ $("search-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const tc = parseTC($("tc-input").value);
   if (!tc) {
-    setSearchError("Enter a tailcat address (optional port, default 8080), e.g. tcpGFwWC…:8080");
+    showToast("Enter a tailcat address (optional port, default 8080), e.g. tcpGFwWC…:8080", "error");
     return;
   }
   closeHistory();
-  setSearchError("");
   showToast("Pinging…");
   $("browse-btn").disabled = true;
   $("ping-btn").disabled = true;
@@ -748,7 +754,6 @@ $("search-form").addEventListener("submit", async (e) => {
   } catch (err) {
     const message = err?.message || String(err);
     showToast(message, "error");
-    setSearchError(message);
     window.tcDemo.pingState = "error";
     window.tcDemo.pingError = message;
     $("browse-btn").disabled = false;
@@ -799,9 +804,34 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+$("derp-url").addEventListener("input", () => {
+  derpURL = $("derp-url").value.trim();
+});
+
 $("derp-url").addEventListener("change", () => {
-  const derp = currentDerp();
-  if (validDerpURL(derp)) saveConfig(derp);
+  derpURL = $("derp-url").value.trim();
+  if (validDerpURL(derpURL)) saveConfig(derpURL);
+});
+
+// iOS WebKit clears inputs with autocomplete="off" when restoring a
+// page from history, sometimes a frame or two after pageshow.
+function restoreAfterHistoryNav() {
+  if ($("derp-url").value !== derpURL) $("derp-url").value = derpURL;
+  if (!$("search-screen").hidden) {
+    $("browse-btn").disabled = false;
+    $("ping-btn").disabled = false;
+  }
+}
+
+window.addEventListener("pageshow", (event) => {
+  restoreAfterHistoryNav();
+  if (!event.persisted) return;
+  let frames = 0;
+  const recheck = () => {
+    restoreAfterHistoryNav();
+    if (++frames < 30) requestAnimationFrame(recheck);
+  };
+  requestAnimationFrame(recheck);
 });
 
 // --- Boot the wasm module ---
@@ -821,7 +851,7 @@ boot().catch((err) => {
   window.tcDemo.errors.push(String(err));
   window.tcDemo.state = "error";
   resolveReady();
-  if (!$("search-screen").hidden) setSearchError("Failed to load WebAssembly.");
+  if (!$("search-screen").hidden) showToast("Failed to load WebAssembly.", "error");
 });
 
 // --- Initial route ---
@@ -832,5 +862,6 @@ if (initialTC) {
 } else {
   const rawTC = params.get("tc");
   $("tc-input").value = rawTC || "";
+  updateSearchIcon();
   showSearch(rawTC ? "Invalid tc parameter. Use tc=<address>:<port>." : "");
 }

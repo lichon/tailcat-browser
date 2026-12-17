@@ -239,3 +239,15 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
 ## Follow-up: tunneled Origin header
 - `web/app.js`: tunneled HTTP requests now send `Origin: <request URL origin>` (e.g. `http://127.0.0.1:<port>`) instead of stripping the browser Origin.
 - e2e asserts the tunneled target receives its own origin; README updated.
+
+## Follow-up: iOS back navigation restores DERP map
+
+- On iOS WebKit (Safari/Chrome), history back from a connected page restores the search
+  screen from the back/forward cache and clears `#derp-url` (it has `autocomplete="off"`),
+  sometimes a frame after `pageshow`; the cached page also keeps Ping/Browse disabled from
+  the submit that navigated away.
+- `web/app.js` now keeps the DERP map URL in a JS variable (`derpURL`) as the source of truth
+  and re-syncs the input (and re-enables the search buttons) on `pageshow`, re-checking each
+  frame for ~500ms after a cached restore.
+- Verified in headless Chrome: clearing the input and firing a persisted `pageshow` restores
+  the URL and re-enables both buttons, including when the clear happens after the event.
