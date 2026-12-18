@@ -1,7 +1,0 @@
-name = "tailcat-browser"
-main = "worker/src/index.js"
-compatibility_date = "2026-12-01"
-
-[assets]
-directory = "./dist"
-binding = "ASSETS"
