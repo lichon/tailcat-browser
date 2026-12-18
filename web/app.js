@@ -708,8 +708,8 @@ $("ping-btn").addEventListener("click", pingTarget);
 
 function updateSearchIcon() {
   const filled = $("tc-input").value.length > 0;
-  $("search-icon-magnify").hidden = filled;
-  $("search-icon-clear").hidden = !filled;
+  $("search-icon-magnify").toggleAttribute("hidden", filled);
+  $("search-icon-clear").toggleAttribute("hidden", !filled);
   $("search-icon-btn").setAttribute("aria-label", filled ? "Clear input" : "Focus input");
 }
 
