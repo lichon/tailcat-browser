@@ -14,10 +14,10 @@ pnpm start     # http://127.0.0.1:8080
 ### Cloudflare Workers deploy
 
 ```bash
-pnpm deploy    # build dist/, then wrangler deploy
+pnpm deploy    # build dist/, then cf deploy
 ```
 
-`wrangler.toml` deploys the `tailcat-browser` Worker with Workers Assets from `dist/`. Workers Assets cap a file at 25 MiB, so `scripts/build.mjs` writes `.assetsignore` excluding the raw `main.wasm`; the Worker serves `/main.wasm` by inflating the pre-gzipped `main.wasm.gz` asset with `DecompressionStream` (Cloudflare strips a Worker-set `Content-Encoding`). `worker/src/index.js` also implements `/__derp/sw.js` like the local server.
+`cloudflare.config.ts` defines the `tailcat-browser` Worker with Workers Assets from `dist/` (via the `wrangler.config.ts` `assetsDirectory` setting for cf's Wrangler bundler). Workers Assets cap a file at 25 MiB, so `scripts/build.mjs` writes `.assetsignore` excluding the raw `main.wasm`; the Worker serves `/main.wasm` by inflating the pre-gzipped `main.wasm.gz` asset with `DecompressionStream` (Cloudflare strips a Worker-set `Content-Encoding`). `worker/src/index.js` also implements `/__derp/sw.js` like the local server.
 
 Open the page with a target:
 
