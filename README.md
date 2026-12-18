@@ -1,11 +1,11 @@
 # tailcat browser
 
-A browser-in-the-browser that opens a service on a [tailcat](https://github.com/tailscale/tailcat) endpoint through DERP. All requests from the embedded browser are hijacked by a service worker and sent through the tailcat tunnel.
+A browser-in-the-browser that opens a service on a [tailcat](https://github.com/tailscale/tailcat) endpoint through DERP. All requests from the embedded browser are hijacked by a service worker and sent through the tailcat tunnel. The tailcat client is implemented directly in JavaScript (DERP over WebSocket, WireGuard, user-space TCP), with no WebAssembly.
 
 ## Run
 
 ```bash
-pnpm build     # go build (js/wasm) + static files + gzip into dist/
+pnpm build     # bundle app.js (esbuild) + copy static files into dist/
 pnpm start     # http://127.0.0.1:8080
 ```
 
@@ -17,7 +17,7 @@ pnpm start     # http://127.0.0.1:8080
 pnpm deploy    # build dist/, then cf deploy
 ```
 
-`cloudflare.config.ts` defines the `tailcat-browser` Worker with Workers Assets from `dist/` (via the `wrangler.config.ts` `assetsDirectory` setting for cf's Wrangler bundler). Workers Assets cap a file at 25 MiB, so `scripts/build.mjs` writes `.assetsignore` excluding the raw `main.wasm`; the Worker serves `/main.wasm` by inflating the pre-gzipped `main.wasm.gz` asset with `DecompressionStream` (Cloudflare strips a Worker-set `Content-Encoding`). `worker/src/index.js` also implements `/__derp/sw.js` like the local server.
+`cloudflare.config.ts` defines the `tailcat-browser` Worker with Workers Assets from `dist/` (via the `wrangler.config.ts` `assetsDirectory` setting for cf's Wrangler bundler). `worker/src/index.js` serves the assets and `/__derp/sw.js`.
 
 Open the page with a target:
 
@@ -44,7 +44,7 @@ tailcat serve --key=new --derpmap-url=https://derp.example/derpmap.json
 
 ### Custom endpoint path in derpmap.json
 
-Tailcat's Go client always dials `/derp`, but a relay may live at another path. A DERP map node can set `Endpoint` (aliases: `Path`, `URI`) and the demo connects there instead:
+Tailcat's Go client always dials `/derp`, but a relay may live at another path. A DERP map node can set `Endpoint` (aliases: `Path`, `URI`) and the JS client connects there instead:
 
 ```json
 {
@@ -66,11 +66,15 @@ Tailcat's Go client always dials `/derp`, but a relay may live at another path. 
 }
 ```
 
-The page fetches the map before using it and rewrites the browser WebSocket URL for that node's host/port from `/derp` to `/api/derp`. A missing leading slash is added; an empty or absent `Endpoint` keeps `/derp`.
+A missing leading slash is added; an empty or absent `Endpoint` keeps `/derp`.
 
 ### Legacy addresses (tailcat ≤ v0.2.0)
 
-Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDiscoPublic`); upstream tailcat v0.8 rejects them with `legacy tailcat address lacks a separate disco key`. Those versions used the raw bytes of the node public key as the disco public key, so the demo detects the missing key, derives it the same way, and re-encodes the address before pinging (`wasm/main.go`). Such addresses also carry no pre-shared key, which current tailcat clients still accept. For full features, run an updated server and use its newly printed address.
+Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDiscoPublic`). The JS client only needs the server's WireGuard public key and DERP region for browser traffic, so those addresses work (as do addresses without a pre-shared key). For full features, run an updated server and use its newly printed address.
+
+### Hybrid addresses
+
+Experimental hybrid post-quantum (ML-KEM-768) addresses (`y` flag in the CBOR address) are rejected with a clear error; run `tailcat serve` without `--hybrid`.
 
 ### Dev server endpoint
 
@@ -78,19 +82,38 @@ Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDis
 
 ## How it works
 
-- `wasm/main.go` builds the tailcat Go library for `js/wasm` and exposes `tailcatPing({ addr, derpMapURL, verbose })` plus `tailcatDial({ addr, derpMapURL, port, verbose })` for TCP streams through the tunnel. `tailcatDial` keeps one shared `tailcat.Client` (and DERP connection) per endpoint + DERP map, so tunneled HTTP requests reuse it; a failed dial drops the client so the next request reconnects.
-- `web/sw.js` is a service worker scoped to `/`. It intercepts every request from the embedded browser iframe (whose URI path mirrors the user-entered target path, like an nginx reverse proxy), asks the page to perform the HTTP request over the tunnel with the origin replaced by `http://127.0.0.1:<port>`, and returns the response. It strips framing headers (`X-Frame-Options`, CSP) and injects a shim that rewrites absolute target-origin `fetch`/`XMLHttpRequest` calls to same-origin paths.
-- `web/app.js` handles the `?tc=` route, the search screen, the settings popup, the general HTTP-over-tunnel client (chunked and content-length bodies, redirects, request bodies), and the service worker message bridge.
-- `web/app.js` wraps the browser `WebSocket` constructor so a map node's `Endpoint` path replaces tailcat's `/derp`.
+- `web/tailcat/` is the pure-JS tailcat client:
+  - `cbor.js` + `addr.js` decode the `tc…` address (CBOR: server public key, optional disco key/PSK, DERP region ID or embedded region) and resolve the DERP node (including custom `Endpoint` paths).
+  - `crypto.js` wraps `@noble/hashes`, `@noble/ciphers` and `@noble/curves` for X25519, BLAKE2s, HMAC-BLAKE2s KDFs, ChaCha20-Poly1305 and NaCl box (XSalsa20-Poly1305).
+  - `derp.js` speaks the DERP protocol over a browser WebSocket (subprotocol `derp`, `FrameServerKey` → `FrameClientInfo` sealed with NaCl box → packet frames, ping/pong, keepalive).
+  - `wireguard.js` implements the WireGuard Noise IKpsk2 handshake (initiator and responder), MAC1/cookie handling, transport encryption and rekeying.
+  - `tcp.js` is a minimal user-space IPv6/TCP client (SYN handshake, ordered stream, retransmission, peer flow control, FIN/RST) using tailcat addresses derived from node keys (`fd7a:115c:a1e0::/48`).
+  - `client.js` exposes `tailcatPing` and `tailcatDial`, sharing one DERP/WireGuard session per endpoint + DERP map.
+- `web/sw.js` is a service worker scoped to `/`. It intercepts every request from the embedded browser iframe (whose URI path mirrors the target path, like an nginx reverse proxy), asks the page to perform the HTTP request over the tunnel with the origin replaced by `http://127.0.0.1:<port>`, and returns the response.
+  - **Static cache**: GET responses for static resources (CSS, JS, images, fonts, wasm, media) are stored in the browser Cache Storage. It honors response `Cache-Control`/`Expires` (`no-store`, `private`, `no-cache` are not cached); static responses without cache headers get a default `Cache-Control: public, max-age=3600`. Cache hits are served without tunnel traffic and marked `X-Tailcat-Cache: HIT` (misses `MISS`). The cache is scoped per tailcat endpoint.
+  - **Target-origin rewriting**: `http://127.0.0.1:<port>` URLs in HTML/CSS/JS responses and `Location` headers are rewritten to the app origin so the service worker intercepts and tunnels them. The injected page shim also rewrites dynamic absolute target-origin `fetch`/`XMLHttpRequest`/beacon/EventSource calls, URL element attributes and history calls.
+  - It strips framing headers (`X-Frame-Options`, CSP), `Set-Cookie`, and hop-by-hop headers, and injects the shim into HTML responses.
+- `web/app.js` handles the `?tc=` route, the search screen, history, settings, `tailcatPing`/`tailcatDial` bridge, HTTP-over-tunnel client (chunked/content-length bodies, redirects, request bodies) and page title/favicon syncing.
+- `scripts/build.mjs` bundles `web/app.js` (including the `web/tailcat/` modules and noble crypto) with esbuild into `dist/app.js` and copies the static files. No Go toolchain or wasm build is needed.
 - `scripts/serve.mjs` serves `dist/`.
-- `web/` is plain HTML/CSS/JS; no frontend build step.
+- `web/` is plain HTML/CSS/JS source; `web/tailcat/` uses ES modules bundled at build time.
 - Browsers have no UDP, so tailcat can only use DERP relays there; direct paths are never established. WebRTC media from proxied pages cannot traverse this HTTP proxy.
+
+## Testing
+
+```bash
+pnpm test:e2e
+```
+
+Runs `scripts/e2e/browser.mjs`: starts a local DERP relay (`scripts/e2e/localderp`, Go helper using `tailscale.com/derp/derpserver`), a real `tailcat serve` target, the app server, and headless Chrome (CDP). It checks JS tailcat ping, browsing through the tunnel, target-origin URL rewriting, redirect rewriting, static cache hits (`X-Tailcat-Cache: HIT`), default cache headers, and no-store bypass. Requires the `tailcat` CLI, Go (to build the local DERP helper if missing), and Chrome/Edge.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `wasm/main.go` | js/wasm entrypoint: `tailcatPing`, `tailcatDial` |
-| `web/` | Page, styles, service worker, and browser logic |
-| `scripts/build.mjs` | Builds `dist/` (wasm, `wasm_exec.js`, page, gzip) |
-| `scripts/serve.mjs` | Static server and DERP map proxy |
+| `web/` | Page, styles, service worker, and app logic |
+| `web/tailcat/` | Pure-JS tailcat client (CBOR, DERP, WireGuard, TCP) |
+| `scripts/build.mjs` | Bundles `web/app.js` and copies static files into `dist/` |
+| `scripts/serve.mjs` | Static server |
+| `scripts/e2e/` | Offline browser e2e (local DERP helper + browser check) |
+| `worker/` | Cloudflare Worker entry for static assets + `/__derp/sw.js` |

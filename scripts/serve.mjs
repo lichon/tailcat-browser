@@ -21,20 +21,12 @@ const STATIC = {
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
   "/llms.txt": ["llms.txt", "text/plain; charset=utf-8"],
-  "/wasm_exec.js": ["wasm_exec.js", "text/javascript; charset=utf-8"],
 };
 
-if (!fs.existsSync(path.join(dist, "main.wasm"))) {
-  console.error(`${dist}/main.wasm is missing; run "npm run build" first.`);
+if (!fs.existsSync(path.join(dist, "app.js"))) {
+  console.error(`${dist}/app.js is missing; run "npm run build" first.`);
   process.exit(1);
 }
-
-const wasmSizes = {
-  plain: fs.statSync(path.join(dist, "main.wasm")).size,
-  gz: fs.existsSync(path.join(dist, "main.wasm.gz"))
-    ? fs.statSync(path.join(dist, "main.wasm.gz")).size
-    : 0,
-};
 
 function sendFile(res, file, headers) {
   res.writeHead(200, headers);
@@ -64,21 +56,6 @@ const server = http.createServer((req, res) => {
       "Content-Type": entry[1],
       "Cache-Control": "no-store",
     });
-    return;
-  }
-
-  if (url.pathname === "/main.wasm") {
-    const useGz = wasmSizes.gz > 0 && /\bgzip\b/.test(req.headers["accept-encoding"] || "");
-    const name = useGz ? "main.wasm.gz" : "main.wasm";
-    const headers = {
-      "Content-Type": "application/wasm",
-      Vary: "Accept-Encoding",
-      "Cache-Control": "public, max-age=31536000, immutable",
-      "X-Uncompressed-Size": String(wasmSizes.plain),
-      "X-Compressed-Size": String(useGz ? wasmSizes.gz : wasmSizes.plain),
-    };
-    if (useGz) headers["Content-Encoding"] = "gzip";
-    sendFile(res, path.join(dist, name), headers);
     return;
   }
 

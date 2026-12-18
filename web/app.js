@@ -1,11 +1,11 @@
 // tailcat browser: browse a service on the far end of a tailcat tunnel.
 // Query param ?tc=<tailcat address>:<port> picks the target; the gear
 // popup configures the DERP map URL.
+import { tailcatPing, tailcatDial } from "./tailcat/client.js";
 
 const $ = (id) => document.getElementById(id);
 
 const DEFAULT_DERP = "https://tailcat.dev/derpmap.json";
-const WASM_VERSION = "__WASM_VERSION__";
 const STORAGE_KEY = "tailcat-browser-config";
 const HISTORY_KEY = "tailcat-browser-history";
 const HISTORY_LIMIT = 20;
@@ -14,86 +14,6 @@ const PREFIX = "/__derp/";
 const params = new URLSearchParams(location.search);
 const verbose = params.has("verbose");
 const DEFAULT_ICON = $("page-icon").getAttribute("href");
-
-// A derpmap.json node may override the DERP URL path with "Endpoint"
-// (e.g. "/api/derp"). tailcat's Go client always dials /derp, so the
-// map is fetched before use and the browser WebSocket URL is rewritten
-// for nodes that set an endpoint path.
-const endpointByHost = new Map();
-const NativeWebSocket = globalThis.WebSocket;
-
-function endpointPath(node) {
-  for (const p of [node.Endpoint, node.Path, node.URI]) {
-    if (typeof p === "string" && p.trim()) {
-      const path = p.trim();
-      return path.startsWith("/") ? path : "/" + path;
-    }
-  }
-  return null;
-}
-
-function registerEndpoints(dm) {
-  endpointByHost.clear();
-  for (const region of Object.values(dm?.Regions || {})) {
-    for (const node of region?.Nodes || []) {
-      const path = endpointPath(node || {});
-      if (!path || !node.HostName) continue;
-      const port = node.DERPPort && node.DERPPort !== 443 ? `:${node.DERPPort}` : "";
-      try {
-        const host = new URL(`https://${node.HostName}${port}`).host.toLowerCase();
-        endpointByHost.set(host, path);
-      } catch {}
-    }
-  }
-}
-
-function rewriteWebSocketURL(url) {
-  try {
-    const u = new URL(String(url));
-    if (u.pathname !== "/derp") return url;
-    const path = endpointByHost.get(u.host.toLowerCase());
-    if (!path) return url;
-    u.pathname = path;
-    return u.toString();
-  } catch {
-    return url;
-  }
-}
-
-function TailcatWebSocket(url, protocols) {
-  const rewritten = rewriteWebSocketURL(url);
-  if (protocols === undefined || protocols === null) {
-    return new NativeWebSocket(rewritten);
-  }
-  return new NativeWebSocket(rewritten, protocols);
-}
-TailcatWebSocket.prototype = NativeWebSocket.prototype;
-for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
-  Object.defineProperty(TailcatWebSocket, k, { value: NativeWebSocket[k] });
-}
-globalThis.WebSocket = TailcatWebSocket;
-
-// The wasm client's netcheck probes /derp/probe (and /derp/latency-check)
-// for DERP region latency. Browsers already know their relay through the
-// DERP map, so keep those probe requests off the network.
-const NativeFetch = globalThis.fetch.bind(globalThis);
-
-function isDerpProbeRequest(input) {
-  try {
-    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const path = new URL(raw, location.href).pathname;
-    return path.endsWith("/derp/probe") || path.endsWith("/derp/latency-check");
-  } catch {
-    return false;
-  }
-}
-
-globalThis.fetch = function (input, init) {
-  if (isDerpProbeRequest(input)) {
-    return Promise.resolve(new Response(null, { status: 404 }));
-  }
-  return NativeFetch(input, init);
-};
 
 window.tcDemo = {
   ready: false,
@@ -417,7 +337,7 @@ async function readResponseOverTunnel(conn) {
 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
-async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = "GET", headers = [], body = null }) {
+async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = "GET", headers = [], body = null, followRedirects = true }) {
   let currentURL = String(url);
   let currentMethod = method;
   let currentBody = body;
@@ -444,7 +364,7 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = 
       conn.close();
     }
     const location = res.headers.get("location");
-    if (REDIRECT_STATUS.has(res.status) && location) {
+    if (followRedirects && REDIRECT_STATUS.has(res.status) && location) {
       if (redirects >= 5) throw new Error("too many redirects");
       currentURL = new URL(location, currentURL).toString();
       if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
@@ -473,6 +393,10 @@ async function ensureBrowserServiceWorker() {
     }
   }
   const reg = await navigator.serviceWorker.register(PREFIX + "sw.js", { scope: "/" });
+  const targetInfo = tcState ? {
+    target: `${tcState.addr}:${tcState.port}`,
+    origin: new URL(tcState.targetURL).origin,
+  } : { target: null, origin: null };
   const worker = reg.active || reg.waiting || reg.installing;
   if (worker && worker.state !== "activated") {
     await new Promise((resolve, reject) => {
@@ -491,7 +415,7 @@ async function ensureBrowserServiceWorker() {
       }, { once: true });
     });
   }
-  (reg.active || worker)?.postMessage({ type: "page-ready" });
+  (reg.active || worker)?.postMessage({ type: "page-ready", ...targetInfo });
 }
 
 async function tunnelFetch(request) {
@@ -501,7 +425,6 @@ async function tunnelFetch(request) {
   if (!validDerpURL(derp)) throw new Error("invalid DERP map URL");
   const mapURL = derp;
   const dm = await loadDERPMap(mapURL).catch(() => null);
-  if (dm) registerEndpoints(dm);
   const target = new URL(tcState.targetURL);
   const reqURL = new URL(request.url, location.href);
   const url = reqURL.origin === location.origin
@@ -515,6 +438,7 @@ async function tunnelFetch(request) {
     method: request.method,
     headers: request.headers || [],
     body: request.body || null,
+    followRedirects: request.followRedirects !== false,
   });
   return {
     status: res.status,
@@ -660,9 +584,7 @@ async function pingAddress(tc) {
   const derp = currentDerp();
   if (!validDerpURL(derp)) throw new Error("Enter a valid DERP map URL in settings.");
   await readyPromise;
-  if (typeof tailcatPing !== "function") throw new Error("WebAssembly not ready");
   const dm = await loadDERPMap(derp).catch(() => null);
-  if (dm) registerEndpoints(dm);
   return tailcatPing({ addr: tc.addr, derpMapURL: derp, derpMap: dm, verbose });
 }
 
@@ -872,25 +794,14 @@ window.addEventListener("pageshow", (event) => {
   requestAnimationFrame(recheck);
 });
 
-// --- Boot the wasm module ---
+// --- Boot ---
 
-async function boot() {
-  const ready = new Promise((resolve) => { globalThis.onTailcatReady = resolve; });
-  const go = new Go();
-  const wasmURL = "main.wasm" + (WASM_VERSION.startsWith("__") ? "" : `?v=${WASM_VERSION}`);
-  const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmURL), go.importObject);
-  go.run(instance);
-  await ready;
+function boot() {
   window.tcDemo.ready = true;
   resolveReady();
 }
 
-boot().catch((err) => {
-  window.tcDemo.errors.push(String(err));
-  window.tcDemo.state = "error";
-  resolveReady();
-  if (!$("search-screen").hidden) showToast("Failed to load WebAssembly.", "error");
-});
+boot();
 
 // --- Initial route ---
 
