@@ -1,7 +1,12 @@
 // Service worker scoped to the whole origin. It hijacks requests made by
 // the in-page browser iframe (whose URI path mirrors the target path, like
-// an nginx reverse proxy) and forwards them to the demo page, which sends
-// the HTTP request through the tailcat DERP tunnel.
+// an nginx reverse proxy) and forwards them to the page, which sends the
+// HTTP request through the tailcat tunnel.
+//
+// Static GET responses are cached in Cache Storage (the browser cache),
+// honoring response cache headers (with a default TTL when absent).
+// Responses referencing the target origin (http://127.0.0.1:<port>) are
+// rewritten to this origin so the service worker intercepts them too.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -17,12 +22,33 @@ const SKIP_HEADERS = new Set([
   "x-frame-options",
 ]);
 
+const CACHE_NAME = "tailcat-static-v1";
+const DEFAULT_STATIC_TTL = 3600;
+const EXPIRES_HEADER = "x-tailcat-cache-expires";
+const STATIC_TYPE_PATTERNS = [
+  /^text\/css\b/i,
+  /^text\/javascript\b/i,
+  /^application\/javascript\b/i,
+  /^application\/x-javascript\b/i,
+  /^application\/wasm\b/i,
+  /^image\//i,
+  /^font\//i,
+  /^application\/font/i,
+  /^audio\//i,
+  /^video\//i,
+  /^application\/manifest\+json\b/i,
+];
+
 const proxiedClients = new Set();
 let pageClientId = null;
+let targetState = { key: null, origin: null };
 
 self.addEventListener("message", (event) => {
-  if (event.data?.type === "page-ready" && event.source?.id) {
-    pageClientId = event.source.id;
+  const data = event.data;
+  if (data?.type === "page-ready") {
+    if (event.source?.id) pageClientId = event.source.id;
+    if (typeof data.target === "string" && data.target) targetState.key = data.target;
+    if (typeof data.origin === "string" && data.origin) targetState.origin = data.origin;
   }
 });
 
@@ -35,6 +61,37 @@ async function pageClient() {
   return all.find((c) => c.frameType === "top-level") ||
     all.find((c) => !proxiedClients.has(c.id)) ||
     all[0] || null;
+}
+
+function parseTCParam(raw) {
+  const match = /^(tc[^/:?#]+)(?::(\d*))?([/?#].*)?$/.exec(String(raw || "").trim());
+  if (!match) return null;
+  const portText = match[2] ?? "";
+  const port = portText === "" ? 8080 : Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { key: `${match[1]}:${port}`, origin: `http://127.0.0.1:${port}` };
+}
+
+let lastClientURL = null;
+let lastClientTarget = null;
+
+async function currentTarget() {
+  const client = await pageClient();
+  if (client?.url) {
+    if (client.url === lastClientURL) return lastClientTarget;
+    lastClientURL = client.url;
+    lastClientTarget = null;
+    try {
+      const u = new URL(client.url);
+      lastClientTarget = parseTCParam(u.searchParams.get("tc"));
+    } catch {}
+    if (lastClientTarget) {
+      targetState = lastClientTarget;
+      return targetState;
+    }
+  }
+  if (targetState.key && targetState.origin) return targetState;
+  return null;
 }
 
 async function fetchViaPage(payload) {
@@ -55,6 +112,7 @@ async function fetchViaPage(payload) {
 function shimScript(finalURL) {
   return `(() => {
   const TARGET = new URL(${JSON.stringify(finalURL)});
+  const SELF_ORIGIN = location.origin;
   function rewrite(input) {
     if (input == null) return input;
     let raw = null;
@@ -64,7 +122,7 @@ function shimScript(finalURL) {
     if (raw == null) return input;
     let u;
     try { u = new URL(raw, document.baseURI); } catch { return input; }
-    if (u.origin === TARGET.origin) return u.pathname + u.search + u.hash;
+    if (u.origin === TARGET.origin) return SELF_ORIGIN + u.pathname + u.search + u.hash;
     return input;
   }
   const nativeFetch = window.fetch;
@@ -80,15 +138,67 @@ function shimScript(finalURL) {
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     return nativeOpen.call(this, method, rewrite(url), ...rest);
   };
+  if (navigator.sendBeacon) {
+    const nativeBeacon = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = function (url, data) {
+      return nativeBeacon(rewrite(url), data);
+    };
+  }
+  if (window.EventSource) {
+    const NativeEventSource = window.EventSource;
+    window.EventSource = function (url, config) {
+      return new NativeEventSource(rewrite(url), config);
+    };
+    window.EventSource.prototype = NativeEventSource.prototype;
+  }
+  const URL_ATTRS = new Set(["src", "href", "srcset", "action", "poster", "data"]);
+  const nativeSetAttribute = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (name, value) {
+    if (URL_ATTRS.has(String(name).toLowerCase()) && typeof value === "string") {
+      value = rewrite(value);
+    }
+    return nativeSetAttribute.call(this, name, value);
+  };
+  for (const [proto, prop] of [[HTMLImageElement, "src"], [HTMLScriptElement, "src"], [HTMLLinkElement, "href"], [HTMLAnchorElement, "href"], [HTMLFormElement, "action"]]) {
+    const desc = Object.getOwnPropertyDescriptor(proto.prototype, prop);
+    if (!desc || !desc.set) continue;
+    Object.defineProperty(proto.prototype, prop, {
+      get: desc.get,
+      set(value) { desc.set.call(this, typeof value === "string" ? rewrite(value) : value); },
+      configurable: true,
+      enumerable: desc.enumerable,
+    });
+  }
+  const nativePush = history.pushState;
+  history.pushState = function (state, title, url) {
+    return nativePush.call(this, state, title, typeof url === "string" ? rewrite(url) : url);
+  };
+  const nativeReplace = history.replaceState;
+  history.replaceState = function (state, title, url) {
+    return nativeReplace.call(this, state, title, typeof url === "string" ? rewrite(url) : url);
+  };
 })();`;
 }
 
-function rewriteHTML(html, finalURL) {
+function rewriteText(text, targetOrigin, selfOrigin) {
+  if (!targetOrigin || targetOrigin === selfOrigin) return text;
+  let out = text.split(targetOrigin).join(selfOrigin);
+  const escapedTarget = targetOrigin.replaceAll("/", "\\/");
+  const escapedSelf = selfOrigin.replaceAll("/", "\\/");
+  if (escapedTarget !== targetOrigin) out = out.split(escapedTarget).join(escapedSelf);
+  const encTarget = encodeURIComponent(targetOrigin);
+  const encSelf = encodeURIComponent(selfOrigin);
+  if (encTarget !== targetOrigin) out = out.split(encTarget).join(encSelf);
+  return out;
+}
+
+function rewriteHTML(html, finalURL, targetOrigin, selfOrigin) {
+  let out = rewriteText(html, targetOrigin, selfOrigin);
   const headTags = `<script>${shimScript(finalURL)}</script>`;
-  if (/<head(\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<head(\s[^>]*)?>/i, (m) => m + headTags);
+  if (/<head(\s[^>]*)?>/i.test(out)) {
+    return out.replace(/<head(\s[^>]*)?>/i, (m) => m + headTags);
   }
-  return headTags + html;
+  return headTags + out;
 }
 
 function errorResponse(message, status = 502) {
@@ -107,7 +217,117 @@ function escapeHTML(s) {
   })[c]);
 }
 
+function isStaticContentType(contentType) {
+  return STATIC_TYPE_PATTERNS.some((re) => re.test(contentType || ""));
+}
+
+function parseCacheControl(value) {
+  const out = new Map();
+  for (const part of String(value || "").split(",")) {
+    const [rawName, ...rest] = part.trim().split("=");
+    if (!rawName) continue;
+    out.set(rawName.trim().toLowerCase(), rest.join("=").trim().replace(/^"|"$/g, ""));
+  }
+  return out;
+}
+
+function cacheDecision(status, headers) {
+  if (status !== 200) return null;
+  const contentType = headers.get("content-type") || "";
+  if (!isStaticContentType(contentType)) return null;
+  if (headers.has("set-cookie")) return null;
+  const cc = parseCacheControl(headers.get("cache-control"));
+  if (cc.has("no-store") || cc.has("private") || cc.has("no-cache")) return null;
+  const vary = (headers.get("vary") || "").trim();
+  if (vary === "*" || vary.split(",").some((v) => v.trim() === "*")) return null;
+  let ttl = null;
+  for (const key of ["s-maxage", "max-age"]) {
+    if (cc.has(key)) {
+      const n = Number(cc.get(key));
+      if (Number.isFinite(n)) ttl = n;
+      break;
+    }
+  }
+  if (ttl === null && headers.has("expires")) {
+    const exp = Date.parse(headers.get("expires"));
+    if (Number.isFinite(exp)) ttl = (exp - Date.now()) / 1000;
+  }
+  if (ttl === null) ttl = DEFAULT_STATIC_TTL;
+  if (!(ttl > 0)) return null;
+  return { ttlSeconds: ttl };
+}
+
+function cacheKeyRequest(targetKey, requestURL) {
+  const u = new URL(requestURL);
+  const keyURL = new URL(
+    `/__tailcat_cache/${encodeURIComponent(targetKey)}${u.pathname}${u.search}`,
+    self.location.origin,
+  );
+  return new Request(keyURL, { method: "GET" });
+}
+
+async function cacheLookup(target, request) {
+  if (!target) return null;
+  let cache;
+  try {
+    cache = await caches.open(CACHE_NAME);
+  } catch {
+    return null;
+  }
+  const key = cacheKeyRequest(target.key, request.url);
+  const cached = await cache.match(key);
+  if (!cached) return null;
+  const expires = Number(cached.headers.get(EXPIRES_HEADER) || 0);
+  if (!expires || Date.now() > expires) {
+    await cache.delete(key).catch(() => {});
+    return null;
+  }
+  const headers = new Headers(cached.headers);
+  headers.delete(EXPIRES_HEADER);
+  headers.set("X-Tailcat-Cache", "HIT");
+  const body = await cached.arrayBuffer();
+  return new Response(body, {
+    status: cached.status,
+    statusText: cached.statusText,
+    headers,
+  });
+}
+
+async function cacheStore(target, request, { status, statusText, headers, payload, decision }) {
+  if (!target || !decision) return null;
+  let cache;
+  try {
+    cache = await caches.open(CACHE_NAME);
+  } catch {
+    return null;
+  }
+  const storedHeaders = new Headers(headers);
+  storedHeaders.delete("x-tailcat-cache");
+  if (!storedHeaders.has("cache-control") && !storedHeaders.has("expires")) {
+    storedHeaders.set("cache-control", `public, max-age=${Math.floor(decision.ttlSeconds)}`);
+  }
+  storedHeaders.set(EXPIRES_HEADER, String(Date.now() + decision.ttlSeconds * 1000));
+  const key = cacheKeyRequest(target.key, request.url);
+  try {
+    await cache.put(key, new Response(payload.slice(), { status, statusText, headers: storedHeaders }));
+  } catch {
+    return null;
+  }
+  return storedHeaders;
+}
+
 async function handle(req) {
+  const target = await currentTarget();
+  const cacheableRequest = req.method === "GET" &&
+    !req.headers.has("range") &&
+    req.destination !== "document" &&
+    req.destination !== "iframe";
+
+  if (cacheableRequest) {
+    const hit = await cacheLookup(target, req);
+    if (hit) return hit;
+  }
+
   const body = req.method === "GET" || req.method === "HEAD"
     ? null
     : new Uint8Array(await req.arrayBuffer());
@@ -116,18 +336,64 @@ async function handle(req) {
     method: req.method,
     headers: [...req.headers],
     body,
+    followRedirects: false,
   });
   if (!res || res.error) return errorResponse(res?.error || "no response");
 
+  let targetOrigin = target?.origin || null;
+  try {
+    if (res.url) targetOrigin = new URL(res.url).origin;
+  } catch {}
+  const selfOrigin = self.location.origin;
+
   const headers = new Headers();
   for (const [name, value] of res.headers || []) {
-    if (!SKIP_HEADERS.has(name.toLowerCase())) headers.set(name, value);
+    const lower = name.toLowerCase();
+    if (SKIP_HEADERS.has(lower)) continue;
+    if (lower === "location" || lower === "content-location") {
+      headers.set(name, rewriteText(value, targetOrigin, selfOrigin));
+    } else {
+      headers.set(name, value);
+    }
   }
   let payload = res.body ? new Uint8Array(res.body) : new Uint8Array(0);
   const contentType = headers.get("content-type") || "";
-  if (contentType.toLowerCase().includes("text/html")) {
-    const html = rewriteHTML(decoder.decode(payload), res.url || req.url);
+  const lowerType = contentType.toLowerCase();
+  if (lowerType.includes("text/html")) {
+    const html = rewriteHTML(decoder.decode(payload), res.url || req.url, targetOrigin, selfOrigin);
     payload = encoder.encode(html);
+    headers.set("cache-control", "no-store");
+  } else if (lowerType.startsWith("text/css")) {
+    const css = rewriteText(decoder.decode(payload), targetOrigin, selfOrigin);
+    payload = encoder.encode(css);
+  } else if (lowerType.includes("javascript") || lowerType.includes("ecmascript")) {
+    const js = rewriteText(decoder.decode(payload), targetOrigin, selfOrigin);
+    payload = encoder.encode(js);
+  }
+
+  const decision = cacheableRequest ? cacheDecision(res.status, headers) : null;
+  if (decision) {
+    const storedHeaders = await cacheStore(target, req, {
+      status: res.status,
+      statusText: res.statusText || "",
+      headers,
+      payload,
+      decision,
+    });
+    if (storedHeaders) {
+      // Return the stored representation (with default cache header added).
+      const outHeaders = new Headers(storedHeaders);
+      outHeaders.delete(EXPIRES_HEADER);
+      outHeaders.set("X-Tailcat-Cache", "MISS");
+      return new Response(payload, {
+        status: res.status,
+        statusText: res.statusText || "",
+        headers: outHeaders,
+      });
+    }
+  }
+  if (cacheableRequest && isStaticContentType(contentType)) {
+    headers.set("X-Tailcat-Cache", "MISS");
   }
   return new Response(payload, {
     status: res.status,
