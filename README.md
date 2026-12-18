@@ -27,7 +27,7 @@ http://127.0.0.1:8080/?tc=<tailcat address>:<port>
 
 `tc` is the `tc…` address printed by `tailcat serve` followed by the port to reach on that endpoint, e.g. `?tc=tcpGFwWC…:8080` (omit the port to default to 8080). The target `http://127.0.0.1:<port>/` is then shown in a full-window iframe. Without a `tc` param, the page shows a centered search-style input where the same `tc…:port` value can be entered; submitting navigates the same tab to `?tc=…` and opens the browser. A **Ping** button on the right side of the input pings the address through its DERP relay and shows the latency.
 
-A settings gear sits at the top-left. Its popup configures the **DERP map URL** only (default `https://tailcat.dev/derpmap.json`, saved in `localStorage`; `?derp=` still overrides it). The map is fetched directly, so a custom map must send CORS headers.
+A settings gear sits at the top-left. Its popup configures the **DERP map URL** only (default `https://tailcat.dev/derpmap.json`, saved in `localStorage`; `?derp=` overrides it, with a missing scheme defaulting to `https://`, e.g. `?derp=derp.example/derpmap.json?x=1`). The map is fetched directly, so a custom map must send CORS headers.
 
 Get a test endpoint:
 
@@ -39,7 +39,7 @@ tailcat serve --key=new
 When using a custom DERP map, point the server at the same map so its region resolves:
 
 ```bash
-tailcat serve --key=new --derpmap-url=https://example.com/derpmap.json
+tailcat serve --key=new --derpmap-url=https://derp.example/derpmap.json
 ```
 
 ### Custom endpoint path in derpmap.json
@@ -56,7 +56,7 @@ Tailcat's Go client always dials `/derp`, but a relay may live at another path. 
         {
           "Name": "1a",
           "RegionID": 1,
-          "HostName": "relay.example.com",
+          "HostName": "relay.derp.example",
           "DERPPort": 443,
           "Endpoint": "/api/derp"
         }
@@ -79,7 +79,7 @@ Addresses from tailcat v0.2.0 and earlier have no separate disco key (`ServerDis
 ## How it works
 
 - `wasm/main.go` builds the tailcat Go library for `js/wasm` and exposes `tailcatPing({ addr, derpMapURL, verbose })` plus `tailcatDial({ addr, derpMapURL, port, verbose })` for TCP streams through the tunnel. `tailcatDial` keeps one shared `tailcat.Client` (and DERP connection) per endpoint + DERP map, so tunneled HTTP requests reuse it; a failed dial drops the client so the next request reconnects.
-- `web/sw.js` is a service worker scoped to `/__derp/`. It intercepts every request from the embedded browser iframe, asks the page to perform the HTTP request over the tunnel, and returns the response. It strips framing headers (`X-Frame-Options`, CSP) and rewrites HTML with a `<base>` tag, root-relative URLs, and an injected shim that routes root-relative `fetch`/`XMLHttpRequest` calls through the proxy.
+- `web/sw.js` is a service worker scoped to `/`. It intercepts every request from the embedded browser iframe (whose URI path mirrors the user-entered target path, like an nginx reverse proxy), asks the page to perform the HTTP request over the tunnel with the origin replaced by `http://127.0.0.1:<port>`, and returns the response. It strips framing headers (`X-Frame-Options`, CSP) and injects a shim that rewrites absolute target-origin `fetch`/`XMLHttpRequest` calls to same-origin paths.
 - `web/app.js` handles the `?tc=` route, the search screen, the settings popup, the general HTTP-over-tunnel client (chunked and content-length bodies, redirects, request bodies), and the service worker message bridge.
 - `web/app.js` wraps the browser `WebSocket` constructor so a map node's `Endpoint` path replaces tailcat's `/derp`.
 - `scripts/serve.mjs` serves `dist/`.

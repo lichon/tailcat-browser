@@ -132,8 +132,16 @@ function saveConfig(derp) {
   } catch {}
 }
 
+function normalizeDerpURL(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return raw;
+  return `https://${raw.replace(/^\/\//, "")}`;
+}
+
 const saved = loadSavedConfig();
-let derpURL = params.get("derp") || saved.derp || DEFAULT_DERP;
+const derpParam = params.get("derp");
+let derpURL = derpParam ? normalizeDerpURL(derpParam) : saved.derp || DEFAULT_DERP;
 $("derp-url").value = derpURL;
 
 // --- Browse history ---
@@ -274,13 +282,19 @@ let tcState = null;
 
 function parseTC(raw) {
   const v = String(raw || "").trim();
-  const i = v.lastIndexOf(":");
-  const addr = i < 0 ? v : v.slice(0, i);
-  const portText = i < 0 ? "" : v.slice(i + 1);
+  const match = /^(tc[^/:?#]+)(?::(\d*))?([/?#].*)?$/.exec(v);
+  if (!match) return null;
+  const addr = match[1];
+  const portText = match[2] ?? "";
   const port = portText === "" ? 8080 : Number(portText);
-  if (!addr.startsWith("tc")) return null;
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return { raw: `${addr}:${port}`, addr, port, targetURL: `http://127.0.0.1:${port}/` };
+  const path = match[3] || "";
+  return {
+    raw: `${addr}:${port}${path}`,
+    addr,
+    port,
+    targetURL: `http://127.0.0.1:${port}${path}`,
+  };
 }
 
 // --- HTTP over the tailcat tunnel ---
@@ -404,7 +418,7 @@ async function readResponseOverTunnel(conn) {
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
 async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = "GET", headers = [], body = null }) {
-  let currentURL = new URL(url).toString();
+  let currentURL = String(url);
   let currentMethod = method;
   let currentBody = body;
   for (let redirects = 0; ; redirects++) {
@@ -453,7 +467,12 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = 
 
 async function ensureBrowserServiceWorker() {
   if (!("serviceWorker" in navigator)) throw new Error("Service workers are not available");
-  const reg = await navigator.serviceWorker.register(PREFIX + "sw.js", { scope: PREFIX });
+  for (const existing of await navigator.serviceWorker.getRegistrations()) {
+    if (new URL(existing.scope).pathname !== "/") {
+      await existing.unregister().catch(() => {});
+    }
+  }
+  const reg = await navigator.serviceWorker.register(PREFIX + "sw.js", { scope: "/" });
   const worker = reg.active || reg.waiting || reg.installing;
   if (worker && worker.state !== "activated") {
     await new Promise((resolve, reject) => {
@@ -463,6 +482,16 @@ async function ensureBrowserServiceWorker() {
       });
     });
   }
+  if (!navigator.serviceWorker.controller) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 1000);
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+    });
+  }
+  (reg.active || worker)?.postMessage({ type: "page-ready" });
 }
 
 async function tunnelFetch(request) {
@@ -473,11 +502,16 @@ async function tunnelFetch(request) {
   const mapURL = derp;
   const dm = await loadDERPMap(mapURL).catch(() => null);
   if (dm) registerEndpoints(dm);
+  const target = new URL(tcState.targetURL);
+  const reqURL = new URL(request.url, location.href);
+  const url = reqURL.origin === location.origin
+    ? target.origin + reqURL.pathname + reqURL.search
+    : reqURL.toString();
   const res = await httpRequestOverTunnel({
     derpMapURL: mapURL,
     derpMap: dm,
     addr: tcState.addr,
-    url: request.url,
+    url,
     method: request.method,
     headers: request.headers || [],
     body: request.body || null,
@@ -540,7 +574,10 @@ function resetPageMetadata() {
 function targetURLFromProxied(href) {
   try {
     const u = new URL(href, location.href);
-    if (u.pathname.startsWith(PREFIX)) return u.pathname.slice(PREFIX.length) + u.search;
+    if (u.origin === location.origin && tcState) {
+      const target = new URL(tcState.targetURL);
+      return target.origin + u.pathname + u.search;
+    }
     return u.href;
   } catch {
     return null;
@@ -686,7 +723,8 @@ async function startBrowse(tc) {
     finishBrowseError(err?.message || String(err));
     return;
   }
-  $("browser-frame").src = PREFIX + tc.targetURL;
+  const target = new URL(tc.targetURL);
+  $("browser-frame").src = target.pathname + target.search + target.hash;
 }
 
 function finishBrowseError(message) {
