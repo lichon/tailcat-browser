@@ -12,7 +12,7 @@ The whole app is a static page plus a Go `js/wasm` client; there is no frontend 
 - The **Ping** button tests the address through DERP, shows the round-trip latency, and then opens the target.
 - Recent connections appear under the search input (stored in `localStorage` under `tailcat-browser-history`, up to 20 entries). Filter by address or page title, click an entry to reopen it, or `×` to remove it.
 - While browsing, the tab title and favicon follow the proxied page (the favicon is fetched over the tunnel); returning to the search screen restores the defaults.
-- The top-left settings gear configures the **DERP map URL** (default `https://tailcat.dev/derpmap.json`, persisted in `localStorage` under `tailcat-browser-config`); `?derp=` overrides it. A custom map must allow CORS, since the map is fetched directly.
+- The top-left settings gear configures the **DERP map URL** (default `https://tailcat.dev/derpmap.json`, persisted in `localStorage` under `tailcat-browser-config`); `?derp=` overrides it (e.g. `?derp=derp.example/derpmap.json?x=1` defaults to `https://`). A custom map must allow CORS, since the map is fetched directly.
 - `?verbose` enables client logging in the browser console.
 
 ## Endpoints
@@ -20,12 +20,12 @@ The whole app is a static page plus a Go `js/wasm` client; there is no frontend 
 - `/` — browser-in-the-browser UI
 - `/llms.txt` — this file
 - `/main.wasm` — tailcat Go client compiled for js/wasm (cache-busted with a content hash)
-- `/__derp/sw.js` — service worker scoped to `/__derp/` that tunnels requests from the embedded browser
+- `/__derp/sw.js` — service worker script registered with scope `/` that tunnels requests from the embedded browser
 
 ## How it works
 
 - `wasm/main.go` builds tailcat's Go library for js/wasm and exposes `tailcatPing({ addr, derpMapURL, verbose })` and `tailcatDial({ addr, derpMapURL, port, verbose })` for TCP streams through the tunnel. `tailcatDial` keeps one shared `tailcat.Client` (and DERP connection) per endpoint + DERP map so tunneled HTTP requests reuse it; a failed dial drops the client so the next request reconnects.
-- `web/sw.js` intercepts every request from the embedded iframe, asks the page to perform the HTTP request over the tunnel, and returns the response. It strips framing headers (`X-Frame-Options`, CSP) and rewrites HTML with a `<base>` tag, root-relative URLs, and an injected shim that routes root-relative `fetch`/`XMLHttpRequest` calls through the proxy.
+- `web/sw.js` intercepts every request from the embedded iframe, asks the page to perform the HTTP request over the tunnel with the origin replaced by `http://127.0.0.1:<port>`, and returns the response. The iframe URI path mirrors the user-entered target path (e.g. `?tc=<addr>:<port>/sdf` loads `/sdf`), like an nginx reverse proxy. It strips framing headers (`X-Frame-Options`, CSP) and injects a shim that rewrites absolute target-origin `fetch`/`XMLHttpRequest` calls to same-origin paths.
 - `web/app.js` handles the `?tc=` route, the search screen, browse history, the settings popup, the general HTTP-over-tunnel client (chunked and content-length bodies, redirects, request bodies), page title/favicon syncing, and the service worker message bridge.
 - `web/app.js` wraps the browser `WebSocket` constructor so a DERP map node may set an `Endpoint` (aliases `Path`, `URI`) path such as `/api/derp` in place of tailcat's hardcoded `/derp`; the map is fetched before use and cached per URL.
 - The wasm client's netcheck probes (`/derp/probe`, `/derp/latency-check`) are stubbed out in the page because browsers already reach the relay through the DERP map.

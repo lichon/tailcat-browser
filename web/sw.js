@@ -1,8 +1,8 @@
-// Service worker scoped to /__derp/. It hijacks every request made by
-// the in-page browser iframe and forwards it to the demo page, which
-// sends the HTTP request through the tailcat DERP tunnel.
+// Service worker scoped to the whole origin. It hijacks requests made by
+// the in-page browser iframe (whose URI path mirrors the target path, like
+// an nginx reverse proxy) and forwards them to the demo page, which sends
+// the HTTP request through the tailcat DERP tunnel.
 
-const PREFIX = "/__derp/";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const SKIP_HEADERS = new Set([
@@ -17,15 +17,24 @@ const SKIP_HEADERS = new Set([
   "x-frame-options",
 ]);
 
+const proxiedClients = new Set();
+let pageClientId = null;
+
+self.addEventListener("message", (event) => {
+  if (event.data?.type === "page-ready" && event.source?.id) {
+    pageClientId = event.source.id;
+  }
+});
+
 async function pageClient() {
   const all = await clients.matchAll({ type: "window", includeUncontrolled: true });
-  return all.find((c) => {
-    try {
-      return !new URL(c.url).pathname.startsWith(PREFIX);
-    } catch {
-      return false;
-    }
-  }) || all[0] || null;
+  if (pageClientId) {
+    const known = all.find((c) => c.id === pageClientId);
+    if (known) return known;
+  }
+  return all.find((c) => c.frameType === "top-level") ||
+    all.find((c) => !proxiedClients.has(c.id)) ||
+    all[0] || null;
 }
 
 async function fetchViaPage(payload) {
@@ -43,15 +52,9 @@ async function fetchViaPage(payload) {
   });
 }
 
-function proxyURL(target) {
-  return PREFIX + target;
-}
-
 function shimScript(finalURL) {
   return `(() => {
   const TARGET = new URL(${JSON.stringify(finalURL)});
-  const PREFIX = "/__derp/";
-  const PROXY_ORIGIN = location.origin;
   function rewrite(input) {
     if (input == null) return input;
     let raw = null;
@@ -61,11 +64,7 @@ function shimScript(finalURL) {
     if (raw == null) return input;
     let u;
     try { u = new URL(raw, document.baseURI); } catch { return input; }
-    if (u.pathname.startsWith(PREFIX)) return input;
-    if (u.origin === TARGET.origin) return PREFIX + u.toString();
-    if (u.origin === PROXY_ORIGIN) {
-      return PREFIX + TARGET.origin + u.pathname + u.search + u.hash;
-    }
+    if (u.origin === TARGET.origin) return u.pathname + u.search + u.hash;
     return input;
   }
   const nativeFetch = window.fetch;
@@ -85,20 +84,11 @@ function shimScript(finalURL) {
 }
 
 function rewriteHTML(html, finalURL) {
-  const origin = new URL(finalURL).origin;
-  const inject = finalURL.endsWith("/") ? finalURL : new URL("./", finalURL).toString();
-  let out = html;
-  out = out.replace(
-    /\b(src|href|action|poster)(\s*=\s*)(["'])\/(?!\/)/gi,
-    `$1$2$3${PREFIX}${origin}/`,
-  );
-  const headTags = `<base href="${proxyURL(inject)}"><script>${shimScript(finalURL)}</script>`;
-  if (/<head(\s[^>]*)?>/i.test(out)) {
-    out = out.replace(/<head(\s[^>]*)?>/i, (m) => m + headTags);
-  } else {
-    out = headTags + out;
+  const headTags = `<script>${shimScript(finalURL)}</script>`;
+  if (/<head(\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(\s[^>]*)?>/i, (m) => m + headTags);
   }
-  return out;
+  return headTags + html;
 }
 
 function errorResponse(message, status = 502) {
@@ -117,15 +107,12 @@ function escapeHTML(s) {
   })[c]);
 }
 
-async function handle(req, url) {
-  const target = req.url.slice(req.url.indexOf(PREFIX) + PREFIX.length);
-  if (!/^https?:\/\//i.test(target)) return errorResponse("invalid tunnel URL", 400);
-
+async function handle(req) {
   const body = req.method === "GET" || req.method === "HEAD"
     ? null
     : new Uint8Array(await req.arrayBuffer());
   const res = await fetchViaPage({
-    url: target,
+    url: req.url,
     method: req.method,
     headers: [...req.headers],
     body,
@@ -139,7 +126,7 @@ async function handle(req, url) {
   let payload = res.body ? new Uint8Array(res.body) : new Uint8Array(0);
   const contentType = headers.get("content-type") || "";
   if (contentType.toLowerCase().includes("text/html")) {
-    const html = rewriteHTML(decoder.decode(payload), res.url || target);
+    const html = rewriteHTML(decoder.decode(payload), res.url || req.url);
     payload = encoder.encode(html);
   }
   return new Response(payload, {
@@ -149,12 +136,34 @@ async function handle(req, url) {
   });
 }
 
+async function isProxiedClient(clientId) {
+  if (!clientId) return false;
+  if (proxiedClients.has(clientId)) return true;
+  try {
+    const client = await clients.get(clientId);
+    if (client && client.frameType === "nested") {
+      proxiedClients.add(clientId);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
-  if (!url.pathname.startsWith(PREFIX)) return;
-  event.respondWith(handle(event.request, url));
+  if (event.request.destination === "iframe") {
+    if (event.resultingClientId) proxiedClients.add(event.resultingClientId);
+    event.respondWith(handle(event.request));
+    return;
+  }
+  event.respondWith((async () => {
+    if (event.clientId && await isProxiedClient(event.clientId)) {
+      return handle(event.request);
+    }
+    return fetch(event.request);
+  })());
 });

@@ -39,6 +39,7 @@ export default {
       const headers = new Headers(asset.headers);
       headers.set("Content-Type", "text/javascript; charset=utf-8");
       headers.set("Cache-Control", "no-store");
+      headers.set("Service-Worker-Allowed", "/");
       return new Response(method === "HEAD" ? null : asset.body, { status: asset.status, headers });
     }
     return new Response("not found\n", {
