@@ -131,7 +131,8 @@ try {
 
   // Target HTTP server (the service behind the tailcat server).
   const targetPort = await freePort();
-  const stats = { html: 0, appjs: 0, plain: 0, nostore: 0, echo: 0 };
+  const stats = { html: 0, appjs: 0, plain: 0, nostore: 0, echo: 0, flaky: 0, flakyRange: null };
+  const flakyBody = Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz".repeat(300));
   const target = http.createServer((req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${targetPort}`);
     if (url.pathname === "/") {
@@ -172,6 +173,38 @@ try {
       res.statusCode = 302;
       res.setHeader("Location", `http://127.0.0.1:${targetPort}/next`);
       res.end();
+      return;
+    }
+    if (url.pathname === "/flaky.txt") {
+      stats.flaky++;
+      if (req.headers.range) stats.flakyRange = req.headers.range;
+      const start = Number(/^bytes=(\d+)-$/.exec(req.headers.range || "")?.[1] ?? 0);
+      if (stats.flaky === 1 && !req.headers.range) {
+        res.writeHead(200, {
+          "Content-Type": "text/plain",
+          "Content-Length": flakyBody.length,
+          "Accept-Ranges": "bytes",
+        });
+        res.flushHeaders();
+        res.write(flakyBody.subarray(0, 6000));
+        setTimeout(() => res.destroy(), 100);
+        return;
+      }
+      const slice = flakyBody.subarray(start);
+      const headers = {
+        "Content-Type": "text/plain",
+        "Content-Length": slice.length,
+        "Accept-Ranges": "bytes",
+      };
+      if (req.headers.range) {
+        res.writeHead(206, {
+          ...headers,
+          "Content-Range": `bytes ${start}-${flakyBody.length - 1}/${flakyBody.length}`,
+        });
+      } else {
+        res.writeHead(200, headers);
+      }
+      res.end(slice);
       return;
     }
     if (url.pathname === "/api/echo") {
@@ -382,6 +415,13 @@ try {
   if (!redir.url.endsWith("/next")) fail(`redirect not rewritten/followed: ${redir.url}`);
   if (!redir.text.includes("next page")) fail("redirect target body missing");
   ok("absolute target-origin redirect rewritten and followed through the SW");
+
+  // Tunnel drop mid-response: SW retries with a Range request and resumes.
+  const flakyText = await evalInFrame(`return fetch("/flaky.txt").then(r => r.text());`);
+  if (flakyText !== flakyBody.toString()) fail(`flaky range resume mismatch (len ${flakyText?.length})`);
+  if (stats.flaky !== 2) fail(`flaky request attempts: ${stats.flaky}`);
+  if (!/^bytes=\d+-$/.test(stats.flakyRange || "")) fail(`range resume header: ${stats.flakyRange}`);
+  ok(`tunnel drop mid-response retried with Range resume (${stats.flakyRange})`);
 
   // Runtime shim: absolute target-origin fetch and POST body.
   const absRes = await evalInFrame(`return fetch(${JSON.stringify(`http://127.0.0.1:${targetPort}/api/echo`)}, {method:"POST", body:"hello-abs"}).then(r => r.text());`);

@@ -99,7 +99,8 @@ async function fetchViaPage(payload) {
   if (!client) return { error: "demo page is not open" };
   return new Promise((resolve) => {
     const { port1, port2 } = new MessageChannel();
-    const timer = setTimeout(() => resolve({ error: "timed out waiting for the tunnel" }), 30_000);
+    // Exceeds the tunnel dial budget (60s meow + 15s keys + 15s TCP dial).
+    const timer = setTimeout(() => resolve({ error: "timed out waiting for the tunnel" }), 120_000);
     port1.onmessage = (e) => {
       clearTimeout(timer);
       resolve(e.data);
@@ -107,6 +108,103 @@ async function fetchViaPage(payload) {
     port1.start();
     client.postMessage({ type: "tunnel-fetch", request: payload }, [port2]);
   });
+}
+
+const MAX_TUNNEL_ATTEMPTS = 4;
+const RETRYABLE_ERROR = /remote close|connection closed|closed|reset|eof|broken pipe/i;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function responseHeader(headers, name) {
+  for (const [key, value] of headers || []) {
+    if (String(key).toLowerCase() === name) return value;
+  }
+  return null;
+}
+
+async function fetchResilient(req, payload) {
+  const canResume = req.method === "GET" && !req.headers.has("range");
+  let accumulated = null;
+  let base = null;
+  let lastError = "no response";
+  let rangeUnsupported = false;
+
+  for (let attempt = 0; attempt < MAX_TUNNEL_ATTEMPTS; attempt++) {
+    if (attempt > 0) await sleep(Math.min(800, 100 * 2 ** (attempt - 1)));
+    let requestPayload = payload;
+    let sentRange = false;
+    if (canResume && accumulated?.length > 0 && !rangeUnsupported) {
+      const extra = [["range", `bytes=${accumulated.length}-`]];
+      const validator = responseHeader(base?.headers, "etag") ||
+        responseHeader(base?.headers, "last-modified");
+      if (validator) extra.push(["if-range", validator]);
+      requestPayload = { ...payload, headers: [...payload.headers, ...extra] };
+      sentRange = true;
+    }
+
+    const res = await fetchViaPage(requestPayload);
+    if (!res || (res.error && res.status == null)) {
+      lastError = res?.error || "no response";
+      if (!RETRYABLE_ERROR.test(lastError)) return { error: lastError };
+      continue;
+    }
+
+    const incoming = res.body ? new Uint8Array(res.body) : new Uint8Array(0);
+    if (sentRange && res.status === 416) {
+      rangeUnsupported = true;
+      accumulated = null;
+      base = null;
+      lastError = "range not satisfiable";
+      continue;
+    }
+    if (sentRange && res.status === 206) {
+      const match = /^bytes (\d+)-/.exec(responseHeader(res.headers, "content-range") || "");
+      if (!match || Number(match[1]) !== accumulated.length) {
+        rangeUnsupported = true;
+        accumulated = null;
+        base = null;
+        lastError = "unexpected content-range";
+        continue;
+      }
+      accumulated = concatBytes(accumulated, incoming);
+    } else {
+      if (sentRange) rangeUnsupported = true;
+      base = {
+        status: res.status,
+        statusText: res.statusText || "",
+        headers: res.headers || [],
+        url: res.url,
+      };
+      accumulated = incoming;
+    }
+
+    if (res.complete !== false) {
+      return {
+        status: base.status,
+        statusText: base.statusText,
+        headers: base.headers,
+        url: base.url,
+        body: accumulated,
+        complete: true,
+      };
+    }
+
+    lastError = res.error || "tunnel connection closed";
+    if (accumulated.length === 0) {
+      base = null;
+      accumulated = null;
+    }
+  }
+  return { error: lastError };
 }
 
 function shimScript(finalURL) {
@@ -331,7 +429,7 @@ async function handle(req) {
   const body = req.method === "GET" || req.method === "HEAD"
     ? null
     : new Uint8Array(await req.arrayBuffer());
-  const res = await fetchViaPage({
+  const res = await fetchResilient(req, {
     url: req.url,
     method: req.method,
     headers: [...req.headers],

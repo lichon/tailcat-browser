@@ -308,31 +308,45 @@ async function readResponseOverTunnel(conn) {
     const idx = line.indexOf(":");
     if (idx > 0) headers.set(line.slice(0, idx).trim().toLowerCase(), line.slice(idx + 1).trim());
   }
-  let body;
-  if ((headers.get("transfer-encoding") || "").toLowerCase().includes("chunked")) {
-    const parts = [];
-    while (true) {
-      const line = await readLine(reader);
-      const size = parseInt(line.split(";")[0].trim(), 16);
-      if (!Number.isFinite(size)) throw new Error(`bad chunk size: ${line}`);
-      if (size === 0) {
-        while ((await readLine(reader)) !== "") {}
-        break;
+  const result = { status: Number(match[1]), statusText: match[2] || "", headers, complete: true };
+  const parts = [];
+  let pendingChunk = 0;
+  try {
+    if ((headers.get("transfer-encoding") || "").toLowerCase().includes("chunked")) {
+      while (true) {
+        const line = await readLine(reader);
+        const size = parseInt(line.split(";")[0].trim(), 16);
+        if (!Number.isFinite(size)) throw new Error(`bad chunk size: ${line}`);
+        if (size === 0) {
+          while ((await readLine(reader)) !== "") {}
+          break;
+        }
+        pendingChunk = size;
+        parts.push(await reader.readExactly(size));
+        pendingChunk = 0;
+        await reader.readExactly(2);
       }
-      parts.push(await reader.readExactly(size));
-      await reader.readExactly(2);
-    }
-    body = concatAll(parts);
-  } else {
-    const contentLength = headers.get("content-length");
-    if (contentLength !== undefined && /^\d+$/.test(contentLength)) {
-      body = await reader.readExactly(Number(contentLength));
+      result.body = concatAll(parts);
     } else {
-      while (await reader.fill()) {}
-      body = reader.buf;
+      const contentLength = headers.get("content-length");
+      if (contentLength !== undefined && /^\d+$/.test(contentLength)) {
+        pendingChunk = Number(contentLength);
+        parts.push(await reader.readExactly(pendingChunk));
+        pendingChunk = 0;
+        result.body = parts[0];
+      } else {
+        while (await reader.fill()) {}
+        result.body = reader.buf;
+      }
     }
+  } catch (err) {
+    // Keep bytes received so far so the service worker can resume with Range.
+    if (pendingChunk > 0 && reader.buf.length) parts.push(reader.buf.subarray(0, pendingChunk));
+    result.body = concatAll(parts);
+    result.complete = false;
+    result.error = err?.message || String(err);
   }
-  return { status: Number(match[1]), statusText: match[2] || "", headers, body };
+  return result;
 }
 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
@@ -379,6 +393,8 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = 
       headers: [...res.headers],
       body: res.body,
       url: currentURL,
+      complete: res.complete,
+      error: res.error,
     };
   }
 }
@@ -446,6 +462,8 @@ async function tunnelFetch(request) {
     headers: res.headers,
     body: res.body,
     url: res.url,
+    complete: res.complete,
+    error: res.error,
   };
 }
 
