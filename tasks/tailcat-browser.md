@@ -251,3 +251,41 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
   frame for ~500ms after a cached restore.
 - Verified in headless Chrome: clearing the input and firing a persisted `pageshow` restores
   the URL and re-enables both buttons, including when the clear happens after the event.
+
+## Follow-up: per-target cookie jar with browser cookie rules
+
+- `web/app.js`: replaced the ad-hoc cookie jar with a per-target jar
+  (`localStorage` key `tailcat-cookies:<addr>:<port>`) following RFC 6265 rules:
+  - `Set-Cookie` parsing honors `Domain` (domain-match / host-only, IP hosts exact,
+    invalid domains rejected), `Path` (including the RFC default path), `Max-Age`
+    (takes precedence over `Expires`), `Expires`, `Secure`, `HttpOnly`, and
+    `__Secure-`/`__Host-` prefixes; replacement keyed by name+domain+path with
+    creation time preserved, expired cookies pruned/deleted.
+  - `Cookie` header includes only matching, unexpired cookies on the right
+    path/domain/secure context, ordered longest path first then earliest creation;
+    the browser-supplied `Cookie` header (app origin) is dropped so app cookies
+    never leak to a target.
+  - Exposed `window.__tailcatCookies` for the same-origin iframe shim.
+- `web/sw.js`: injected shim redirects `document.cookie` reads/writes in proxied
+  pages to the per-target jar (hiding HttpOnly cookies; JS-set cookies are
+  stored non-HttpOnly), using the target key passed from the SW target state.
+- `web/tailcat/addr.js` / `scripts/e2e/localderp`: plain-HTTP test relay nodes use
+  a dedicated `InsecureWS` map field for the `ws://` scheme so TLS server-map
+  nodes keep `wss://`; e2e rebuild note: delete `.build/localderp.exe` if the Go
+  helper changes.
+- E2E (`pnpm test:e2e`): 14/14 in ~2.3s, adding Set-Cookie rule checks, path
+  default/ordering, HttpOnly hiding and deletion via `document.cookie`, and a
+  second tailcat target confirming isolated jars and no app-origin cookie leak.
+
+## Follow-up: compact target keys parsed from the tc address
+
+- `web/tailcat/addr.js`: added `encodeBase64URL` and `targetKeyFromAddr`
+  (CBOR-parses the `tc…` address and uses `base64url(serverPublic):port`,
+  falling back to the raw address if parsing fails).
+- `web/app.js` / `web/sw.js`: cookie jar keys (and `document.cookie` shim key),
+  SW static cache keys, and page-ready target identity all use the compact
+  parsed key instead of the full `tc…` address string (e.g. ~60 chars vs ~250).
+- `scripts/build.mjs` now bundles `web/sw.js` with esbuild into `dist/sw.js` so
+  the service worker shares `tailcat/addr.js` parsing.
+- E2E adds checks that cookie and static-cache keys are compact and exclude the
+  raw address: 15/15 in ~1.6s.

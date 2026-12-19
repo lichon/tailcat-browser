@@ -23,7 +23,16 @@ await build({
   logLevel: "warning",
 });
 
-for (const name of ["index.html", "style.css", "sw.js", "llms.txt"]) {
+await build({
+  entryPoints: [path.join(web, "sw.js")],
+  bundle: true,
+  format: "iife",
+  target: ["es2022"],
+  outfile: path.join(dist, "sw.js"),
+  logLevel: "warning",
+});
+
+for (const name of ["index.html", "style.css", "llms.txt"]) {
   fs.copyFileSync(path.join(web, name), path.join(dist, name));
 }
 
