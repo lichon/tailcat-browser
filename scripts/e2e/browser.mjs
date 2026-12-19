@@ -125,8 +125,9 @@ try {
   localderp.stdout.on("data", (d) => { derpOut += d; });
   localderp.stderr.on("data", () => {});
   const derpPorts = await waitFor(async () => {
-    const m = /\{"derpPort":(\d+),"httpPort":(\d+)\}/.exec(derpOut);
-    return m ? { derpPort: Number(m[1]), httpPort: Number(m[2]) } : null;
+    const line = derpOut.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+    if (!line) return null;
+    try { return JSON.parse(line); } catch { return null; }
   }, 5000, "localderp startup").catch((err) => fail(err.message));
 
   // Target HTTP server (the service behind the tailcat server).
@@ -207,13 +208,35 @@ try {
       res.end(slice);
       return;
     }
-    if (url.pathname === "/api/echo") {
+    if (url.pathname === "/set-cookie") {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Set-Cookie", [
+        "sid=abc123; Path=/; Max-Age=3600; HttpOnly",
+        "theme=dark; Path=/; Max-Age=3600",
+        "scoped=api; Path=/api; Max-Age=3600",
+        "other=no; Path=/other; Max-Age=3600",
+        "order=root; Path=/; Max-Age=3600",
+        "order=deep; Path=/api/echo; Max-Age=3600",
+        "sec=yes; Path=/; Max-Age=3600; Secure",
+        "dropped=1; Path=/; Domain=example.com; Max-Age=3600",
+        "dead=1; Path=/; Max-Age=0",
+      ]);
+      res.end("<!doctype html><html><head><title>Cookies</title></head><body>set</body></html>");
+      return;
+    }
+    if (url.pathname === "/nested/set-cookie") {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Set-Cookie", "def=1; Max-Age=3600");
+      res.end("ok");
+      return;
+    }
+    if (url.pathname === "/api/echo" || url.pathname === "/nested/echo" || url.pathname === "/echo") {
       stats.echo++;
       let body = "";
       req.on("data", (c) => { body += c; });
       req.on("end", () => {
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ method: req.method, path: url.pathname, body }));
+        res.end(JSON.stringify({ method: req.method, path: url.pathname, body, cookie: req.headers.cookie || "" }));
       });
       return;
     }
@@ -228,6 +251,7 @@ try {
 
   // Real tailcat server forwarding to the target HTTP server.
   const mapURL = `http://127.0.0.1:${derpPorts.httpPort}/server-map.json`;
+  const clientMapURL = `http://127.0.0.1:${derpPorts.httpPort}/client-map.json`;
   const tailcat = spawnCmd(findTailcat(), [
     "serve", "--key=new", "--full-address", `--derpmap-url=${mapURL}`, String(targetPort),
   ]);
@@ -238,7 +262,17 @@ try {
     const m = /address: (tc\S+)/.exec(tailcatErr);
     return m ? m[1] : null;
   }, 8000, "tailcat serve address").catch((err) => fail(err.message));
-  ok(`tailcat server ready (${tailcatAddr.slice(0, 18)}…)`);
+  const tailcat2 = spawnCmd(findTailcat(), [
+    "serve", "--key=new", "--full-address", `--derpmap-url=${mapURL}`, String(targetPort),
+  ]);
+  cleanupFns.push(() => killChild(tailcat2));
+  let tailcat2Err = "";
+  tailcat2.stderr.on("data", (d) => { tailcat2Err += d; });
+  const tailcat2Addr = await waitFor(() => {
+    const m = /address: (tc\S+)/.exec(tailcat2Err);
+    return m ? m[1] : null;
+  }, 8000, "second tailcat serve address").catch((err) => fail(err.message));
+  ok(`tailcat servers ready (${tailcatAddr.slice(0, 18)}… and ${tailcat2Addr.slice(0, 18)}…)`);
 
   // App server.
   const appPort = await freePort();
@@ -326,7 +360,7 @@ try {
   }
 
   // Load search page and submit the address (pings, then navigates to ?tc=).
-  const searchURL = `http://127.0.0.1:${appPort}/?derp=${encodeURIComponent(mapURL)}`;
+  const searchURL = `http://127.0.0.1:${appPort}/?derp=${encodeURIComponent(clientMapURL)}`;
   await send("Page.navigate", { url: searchURL });
   await waitFor(() => evalJS("window.tcDemo && window.tcDemo.ready"), 5000, "page ready");
   await evalJS(`(() => {
@@ -427,6 +461,63 @@ try {
   const absRes = await evalInFrame(`return fetch(${JSON.stringify(`http://127.0.0.1:${targetPort}/api/echo`)}, {method:"POST", body:"hello-abs"}).then(r => r.text());`);
   if (!absRes.includes('"body":"hello-abs"')) fail(`shim absolute fetch failed: ${absRes}`);
   ok("shim rewrites absolute target-origin fetch and preserves POST body");
+
+  // Cookie jar: browser rules for Set-Cookie / Cookie headers per target.
+  await evalInFrame(`return fetch("/set-cookie").then(r => r.status);`);
+  const cookieHeader = JSON.parse(await evalInFrame(`return fetch("/api/echo").then(r => r.text());`)).cookie;
+  const sent = cookieHeader.split("; ");
+  for (const pair of ["sid=abc123", "theme=dark", "scoped=api", "sec=yes"]) {
+    if (!sent.includes(pair)) fail(`cookie header missing ${pair}: ${cookieHeader}`);
+  }
+  for (const pair of ["other=no", "dropped=1", "dead=1", "def=1"]) {
+    if (cookieHeader.includes(pair)) fail(`cookie header unexpectedly has ${pair}: ${cookieHeader}`);
+  }
+  if (cookieHeader.indexOf("order=deep") < 0 ||
+    cookieHeader.indexOf("order=deep") > cookieHeader.indexOf("order=root")) {
+    fail(`cookie path ordering wrong: ${cookieHeader}`);
+  }
+  await evalInFrame(`return fetch("/nested/set-cookie").then(r => r.status);`);
+  const nestedEcho = JSON.parse(await evalInFrame(`return fetch("/nested/echo").then(r => r.text());`));
+  if (!nestedEcho.cookie.includes("def=1")) fail(`default path cookie not sent under /nested: ${nestedEcho.cookie}`);
+  const apiEcho = JSON.parse(await evalInFrame(`return fetch("/api/echo").then(r => r.text());`));
+  if (apiEcho.cookie.includes("def=1")) fail(`default path cookie leaked to /api: ${apiEcho.cookie}`);
+  ok("Set-Cookie stored per browser rules and sent with Cookie header");
+
+  // Storage and cache keys use the parsed address (server public key:port), not the raw tc address.
+  const cookieKeys = JSON.parse(await evalJS(`JSON.stringify(Object.keys(localStorage).filter(k => k.startsWith("tailcat-cookies:")))`));
+  if (cookieKeys.length !== 1 || !cookieKeys[0].endsWith(`:${targetPort}`) ||
+    cookieKeys[0].length > 80 || cookieKeys[0].includes(tailcatAddr)) {
+    fail(`cookie storage key not compact: ${JSON.stringify(cookieKeys)}`);
+  }
+  const cacheURLs = JSON.parse(await evalInFrame(`return caches.open("tailcat-static-v1").then(c => c.keys()).then(rs => JSON.stringify(rs.map(r => r.url)))`));
+  if (!cacheURLs.length || cacheURLs.some((u) => u.includes(tailcatAddr))) {
+    fail(`static cache keys not compact: ${JSON.stringify(cacheURLs)}`);
+  }
+  ok(`target keys parsed from tc address (${cookieKeys[0].slice(0, 32)}…, ${cookieKeys[0].length} chars)`);
+
+  // document.cookie operates on the target jar (hidden HttpOnly, deletion works).
+  const docCookie = await evalInFrame(`document.cookie = "js=1; Path=/"; return document.cookie;`);
+  if (docCookie.includes("sid=abc123")) fail(`HttpOnly cookie visible in document.cookie: ${docCookie}`);
+  if (!docCookie.includes("theme=dark") || !docCookie.includes("js=1")) fail(`document.cookie missing entries: ${docCookie}`);
+  const jsEcho = JSON.parse(await evalInFrame(`return fetch("/api/echo").then(r => r.text());`));
+  if (!jsEcho.cookie.includes("js=1")) fail(`document.cookie value not sent to target: ${jsEcho.cookie}`);
+  const docDeleted = await evalInFrame(`document.cookie = "js=1; Path=/; Max-Age=0"; return document.cookie;`);
+  if (docDeleted.includes("js=1")) fail(`document.cookie deletion failed: ${docDeleted}`);
+  ok("document.cookie reads/writes the per-target jar and honors HttpOnly");
+
+  // A different target gets its own jar; app-origin browser cookies are never forwarded.
+  await evalJS(`document.cookie = "app=leak; Path=/"`);
+  const target2URL = `http://127.0.0.1:${appPort}/?tc=${encodeURIComponent(`${tailcat2Addr}:${targetPort}`)}` +
+    `&derp=${encodeURIComponent(clientMapURL)}`;
+  await send("Page.navigate", { url: target2URL });
+  await waitFor(async () => {
+    const st = await evalJS("window.tcDemo && window.tcDemo.browseState").catch(() => null);
+    if (st === "error") throw new Error("browse failed: " + await evalJS("window.tcDemo.browseError").catch(() => ""));
+    return st === "ok";
+  }, 15000, "second target browse").catch((err) => fail(err.message));
+  const target2Echo = JSON.parse(await evalInFrame(`return fetch("/api/echo").then(r => r.text());`));
+  if (target2Echo.cookie !== "") fail(`second target inherited cookies: ${target2Echo.cookie}`);
+  ok("second target has an isolated cookie jar and app-origin cookies are not forwarded");
 
   const errors = await waitFor(async () => {
     const v = await evalJS("JSON.stringify(window.tcDemo.errors)").catch(() => "[]");

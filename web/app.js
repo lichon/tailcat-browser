@@ -2,6 +2,7 @@
 // Query param ?tc=<tailcat address>:<port> picks the target; the gear
 // popup configures the DERP map URL.
 import { tailcatPing, tailcatDial } from "./tailcat/client.js";
+import { targetKeyFromAddr } from "./tailcat/addr.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -297,6 +298,212 @@ async function readLine(reader) {
   return textDecoder.decode(raw.slice(0, -2));
 }
 
+// --- Tunnel cookie jar (Set-Cookie cannot set browser cookies from a SW response) ---
+// Cookies are partitioned per target (parsed server public key:port) and matched
+// with the browser cookie rules (RFC 6265): domain/host-only, path, expiry,
+// Secure and HttpOnly flags, and longest-path/earliest-creation header ordering.
+
+const COOKIE_KEY_PREFIX = "tailcat-cookies:";
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+
+function targetKeyOf(tc) {
+  if (!tc) return "";
+  if (!tc.storageKey) tc.storageKey = targetKeyFromAddr(tc.addr, tc.port);
+  return tc.storageKey;
+}
+
+function cookieStorageKey(targetKey) {
+  return COOKIE_KEY_PREFIX + targetKey;
+}
+
+function isSecureURL(u) {
+  return u.protocol === "https:" || LOOPBACK_HOSTS.includes(u.hostname.toLowerCase());
+}
+
+function isIPHost(host) {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
+}
+
+function domainMatches(host, domain) {
+  if (host === domain) return true;
+  return !isIPHost(host) && host.endsWith("." + domain);
+}
+
+function pathMatches(pathname, cookiePath) {
+  if (pathname === cookiePath) return true;
+  if (!pathname.startsWith(cookiePath)) return false;
+  return cookiePath.endsWith("/") || pathname[cookiePath.length] === "/";
+}
+
+function defaultCookiePath(pathname) {
+  if (!pathname || pathname[0] !== "/") return "/";
+  const last = pathname.lastIndexOf("/");
+  return last <= 0 ? "/" : pathname.slice(0, last);
+}
+
+function loadCookieJar(targetKey) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(cookieStorageKey(targetKey)) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((c) => c && typeof c.name === "string" && typeof c.value === "string")
+      .map((c, i) => ({
+        name: c.name,
+        value: c.value,
+        domain: typeof c.domain === "string" && c.domain ? c.domain.toLowerCase() : "127.0.0.1",
+        hostOnly: c.hostOnly !== false,
+        path: typeof c.path === "string" && c.path.startsWith("/") ? c.path : "/",
+        expires: Number.isFinite(c.expires) ? c.expires : null,
+        secure: !!c.secure,
+        httpOnly: !!c.httpOnly,
+        created: Number.isFinite(c.created) ? c.created : i,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function saveCookieJar(targetKey, jar) {
+  try {
+    localStorage.setItem(cookieStorageKey(targetKey), JSON.stringify(jar));
+  } catch {}
+}
+
+function parseSetCookie(raw, { host, pathname, secureContext }) {
+  const parts = String(raw).split(";");
+  const first = parts[0];
+  const eq = first.indexOf("=");
+  if (eq <= 0) return null;
+  const name = first.slice(0, eq).trim();
+  if (!name) return null;
+  const cookie = {
+    name,
+    value: first.slice(eq + 1).trim(),
+    domain: host,
+    hostOnly: true,
+    path: null,
+    expires: null,
+    secure: false,
+    httpOnly: false,
+  };
+  for (const part of parts.slice(1)) {
+    const i = part.indexOf("=");
+    const attr = (i < 0 ? part : part.slice(0, i)).trim().toLowerCase();
+    const val = i < 0 ? "" : part.slice(i + 1).trim();
+    if (attr === "path") {
+      if (val.startsWith("/")) cookie.path = val;
+    } else if (attr === "domain") {
+      const domain = val.replace(/^\.+/, "").toLowerCase();
+      if (!domain) continue;
+      if (!domainMatches(host, domain)) return null;
+      if (isIPHost(host) && host !== domain) return null;
+      cookie.domain = domain;
+      cookie.hostOnly = false;
+    } else if (attr === "max-age") {
+      if (/^-?\d+$/.test(val)) {
+        const n = Number(val);
+        if (Number.isFinite(n)) cookie.expires = Date.now() + n * 1000;
+      }
+    } else if (attr === "expires") {
+      if (cookie.expires === null) {
+        const t = Date.parse(val);
+        if (Number.isFinite(t)) cookie.expires = t;
+      }
+    } else if (attr === "secure") cookie.secure = true;
+    else if (attr === "httponly") cookie.httpOnly = true;
+  }
+  if (!cookie.path) cookie.path = defaultCookiePath(pathname);
+  if (cookie.secure && !secureContext) return null;
+  if (name.startsWith("__Secure-") && (!cookie.secure || !secureContext)) return null;
+  if (name.startsWith("__Host-") &&
+    (!cookie.secure || !secureContext || !cookie.hostOnly || cookie.path !== "/")) return null;
+  return cookie;
+}
+
+function matchingCookies(targetKey, href) {
+  const u = new URL(href);
+  const host = u.hostname.toLowerCase();
+  const pathname = u.pathname || "/";
+  const secureContext = isSecureURL(u);
+  const now = Date.now();
+  return loadCookieJar(targetKey)
+    .filter((c) => c.expires === null || c.expires > now)
+    .filter((c) => (c.hostOnly ? host === c.domain : domainMatches(host, c.domain)))
+    .filter((c) => pathMatches(pathname, c.path))
+    .filter((c) => !c.secure || secureContext)
+    .sort((a, b) => b.path.length - a.path.length || a.created - b.created);
+}
+
+function upsertCookie(targetKey, cookie) {
+  const now = Date.now();
+  const jar = loadCookieJar(targetKey).filter((c) => c.expires === null || c.expires > now);
+  const idx = jar.findIndex((c) =>
+    c.name === cookie.name && c.domain === cookie.domain && c.path === cookie.path);
+  if (cookie.expires !== null && cookie.expires <= now) {
+    if (idx >= 0) jar.splice(idx, 1);
+  } else {
+    const entry = {
+      name: cookie.name,
+      value: cookie.value,
+      domain: cookie.domain,
+      hostOnly: cookie.hostOnly,
+      path: cookie.path,
+      expires: cookie.expires,
+      secure: cookie.secure,
+      httpOnly: cookie.httpOnly,
+      created: idx >= 0 ? jar[idx].created : now,
+    };
+    if (idx >= 0) jar[idx] = entry;
+    else jar.push(entry);
+  }
+  saveCookieJar(targetKey, jar);
+}
+
+function storeTunnelCookies(targetKey, url, raws) {
+  if (!raws || !raws.length) return;
+  const u = new URL(url);
+  const ctx = {
+    host: u.hostname.toLowerCase(),
+    pathname: u.pathname || "/",
+    secureContext: isSecureURL(u),
+  };
+  for (const raw of raws) {
+    const cookie = parseSetCookie(raw, ctx);
+    if (cookie) upsertCookie(targetKey, cookie);
+  }
+}
+
+function tunnelCookieHeader(targetKey, url) {
+  return matchingCookies(targetKey, url).map((c) => `${c.name}=${c.value}`).join("; ");
+}
+
+// Same-origin API used by the injected iframe shim for document.cookie.
+window.__tailcatCookies = {
+  get(targetKey, href) {
+    try {
+      return matchingCookies(targetKey, href)
+        .filter((c) => !c.httpOnly)
+        .map((c) => `${c.name}=${c.value}`)
+        .join("; ");
+    } catch {
+      return "";
+    }
+  },
+  set(targetKey, href, raw) {
+    try {
+      const u = new URL(href);
+      const cookie = parseSetCookie(raw, {
+        host: u.hostname.toLowerCase(),
+        pathname: u.pathname || "/",
+        secureContext: isSecureURL(u),
+      });
+      if (!cookie) return;
+      cookie.httpOnly = false;
+      upsertCookie(targetKey, cookie);
+    } catch {}
+  },
+};
+
 async function readResponseOverTunnel(conn) {
   const reader = new TunnelReader(conn);
   const head = textDecoder.decode(await reader.readUntil(new Uint8Array([13, 10, 13, 10])));
@@ -304,11 +511,16 @@ async function readResponseOverTunnel(conn) {
   const match = /^HTTP\/1\.[01] (\d{3})(?: (.*))?$/.exec(lines[0]);
   if (!match) throw new Error(`unexpected HTTP response: ${lines[0]}`);
   const headers = new Map();
+  const setCookies = [];
   for (const line of lines.slice(1)) {
     const idx = line.indexOf(":");
-    if (idx > 0) headers.set(line.slice(0, idx).trim().toLowerCase(), line.slice(idx + 1).trim());
+    if (idx <= 0) continue;
+    const name = line.slice(0, idx).trim().toLowerCase();
+    const value = line.slice(idx + 1).trim();
+    if (name === "set-cookie") setCookies.push(value);
+    headers.set(name, value);
   }
-  const result = { status: Number(match[1]), statusText: match[2] || "", headers, complete: true };
+  const result = { status: Number(match[1]), statusText: match[2] || "", headers, setCookies, complete: true };
   const parts = [];
   let pendingChunk = 0;
   try {
@@ -351,7 +563,7 @@ async function readResponseOverTunnel(conn) {
 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
-async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = "GET", headers = [], body = null, followRedirects = true }) {
+async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, targetKey, url, method = "GET", headers = [], body = null, followRedirects = true }) {
   let currentURL = String(url);
   let currentMethod = method;
   let currentBody = body;
@@ -365,15 +577,23 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = 
         `Origin: ${u.origin}\r\nConnection: close\r\nAccept-Encoding: identity\r\n`;
       for (const [name, value] of headers) {
         const lower = name.toLowerCase();
-        if (["host", "connection", "accept-encoding", "content-length", "origin"].includes(lower)) continue;
+        if (["host", "connection", "accept-encoding", "content-length", "origin", "cookie"].includes(lower)) continue;
         head += `${name}: ${value}\r\n`;
       }
+      const cookieHeader = tunnelCookieHeader(targetKey, currentURL);
+      if (cookieHeader) head += `Cookie: ${cookieHeader}\r\n`;
       const hasBody = currentBody && currentBody.length > 0;
       if (hasBody) head += `Content-Length: ${currentBody.length}\r\n`;
       head += "\r\n";
+      if (verbose) console.log(`[tailcat http] -> ${currentMethod} ${currentURL}\n${head.trimEnd()}`);
       await conn.write(textEncoder.encode(head));
       if (hasBody) await conn.write(currentBody);
       res = await readResponseOverTunnel(conn);
+      storeTunnelCookies(targetKey, currentURL, res.setCookies);
+      if (verbose) {
+        const resHeaders = [...res.headers, ...res.setCookies.map((v) => ["set-cookie", v])];
+        console.log(`[tailcat http] <- ${res.status} ${res.statusText}`, resHeaders);
+      }
     } finally {
       conn.close();
     }
@@ -390,7 +610,7 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, url, method = 
     return {
       status: res.status,
       statusText: res.statusText,
-      headers: [...res.headers],
+      headers: [...res.headers, ...res.setCookies.map((v) => ["set-cookie", v])],
       body: res.body,
       url: currentURL,
       complete: res.complete,
@@ -410,7 +630,7 @@ async function ensureBrowserServiceWorker() {
   }
   const reg = await navigator.serviceWorker.register(PREFIX + "sw.js", { scope: "/" });
   const targetInfo = tcState ? {
-    target: `${tcState.addr}:${tcState.port}`,
+    target: targetKeyOf(tcState),
     origin: new URL(tcState.targetURL).origin,
   } : { target: null, origin: null };
   const worker = reg.active || reg.waiting || reg.installing;
@@ -450,6 +670,7 @@ async function tunnelFetch(request) {
     derpMapURL: mapURL,
     derpMap: dm,
     addr: tcState.addr,
+    targetKey: targetKeyOf(tcState),
     url,
     method: request.method,
     headers: request.headers || [],

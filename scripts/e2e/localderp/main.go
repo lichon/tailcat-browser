@@ -1,7 +1,7 @@
 // A local DERP relay for the e2e test: WebSocket DERP at /api/derp
 // (for the browser demo), classic DERP at /derp (for the native
-// tailcat server), over a self-signed TLS cert, plus plain-HTTP DERP
-// maps for both sides.
+// tailcat server), over a self-signed TLS cert, plus a plain-HTTP
+// listener for browsers (client-map.json) and DERP maps for both sides.
 package main
 
 import (
@@ -66,6 +66,13 @@ func main() {
 	go func() { log.Fatal(http.Serve(tlsLn, mux)) }()
 	derpPort := tlsLn.Addr().(*net.TCPAddr).Port
 
+	plainLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal(err)
+	}
+	go func() { log.Fatal(http.Serve(plainLn, mux)) }()
+	plainDerpPort := plainLn.Addr().(*net.TCPAddr).Port
+
 	// Without a STUN responder, netcheck burns ~3s before declaring a
 	// report and the native server's home DERP connection is delayed.
 	uln, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -90,13 +97,13 @@ func main() {
 
 	mapMux := http.NewServeMux()
 	mapMux.HandleFunc("/server-map.json", func(w http.ResponseWriter, r *http.Request) {
-		writeMap(w, derpPort, stunPort, "")
+		writeMap(w, derpPort, stunPort, "", false)
 	})
 	mapMux.HandleFunc("/default-map.json", func(w http.ResponseWriter, r *http.Request) {
-		writeMap(w, derpPort, stunPort, "")
+		writeMap(w, derpPort, stunPort, "", false)
 	})
 	mapMux.HandleFunc("/client-map.json", func(w http.ResponseWriter, r *http.Request) {
-		writeMap(w, derpPort, stunPort, "/api/derp")
+		writeMap(w, plainDerpPort, stunPort, "/api/derp", true)
 	})
 	mapMux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -121,13 +128,14 @@ func main() {
 	go func() { log.Fatal(http.Serve(httpLn, cors(mapMux))) }()
 
 	json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"derpPort": derpPort,
-		"httpPort": httpLn.Addr().(*net.TCPAddr).Port,
+		"derpPort":      derpPort,
+		"plainDerpPort": plainDerpPort,
+		"httpPort":      httpLn.Addr().(*net.TCPAddr).Port,
 	})
 	select {}
 }
 
-func writeMap(w http.ResponseWriter, derpPort, stunPort int, endpoint string) {
+func writeMap(w http.ResponseWriter, derpPort, stunPort int, endpoint string, insecureWS bool) {
 	node := map[string]any{
 		"Name":             "1a",
 		"RegionID":         1,
@@ -140,6 +148,9 @@ func writeMap(w http.ResponseWriter, derpPort, stunPort int, endpoint string) {
 	}
 	if endpoint != "" {
 		node["Endpoint"] = endpoint
+	}
+	if insecureWS {
+		node["InsecureWS"] = true
 	}
 	dm := map[string]any{
 		"OmitDefaultRegions": true,

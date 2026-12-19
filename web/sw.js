@@ -8,6 +8,8 @@
 // Responses referencing the target origin (http://127.0.0.1:<port>) are
 // rewritten to this origin so the service worker intercepts them too.
 
+import { targetKeyFromAddr } from "./tailcat/addr.js";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const SKIP_HEADERS = new Set([
@@ -69,7 +71,7 @@ function parseTCParam(raw) {
   const portText = match[2] ?? "";
   const port = portText === "" ? 8080 : Number(portText);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return { key: `${match[1]}:${port}`, origin: `http://127.0.0.1:${port}` };
+  return { key: targetKeyFromAddr(match[1], port), origin: `http://127.0.0.1:${port}` };
 }
 
 let lastClientURL = null;
@@ -207,9 +209,10 @@ async function fetchResilient(req, payload) {
   return { error: lastError };
 }
 
-function shimScript(finalURL) {
+function shimScript(finalURL, targetKey) {
   return `(() => {
   const TARGET = new URL(${JSON.stringify(finalURL)});
+  const TARGET_KEY = ${JSON.stringify(targetKey || "")};
   const SELF_ORIGIN = location.origin;
   function rewrite(input) {
     if (input == null) return input;
@@ -275,6 +278,32 @@ function shimScript(finalURL) {
   history.replaceState = function (state, title, url) {
     return nativeReplace.call(this, state, title, typeof url === "string" ? rewrite(url) : url);
   };
+  function cookieHref() {
+    return TARGET.origin + location.pathname + location.search;
+  }
+  function cookieAPI() {
+    try {
+      const top = window.top;
+      return top && top.__tailcatCookies ? top.__tailcatCookies : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const nativeCookie = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+    Object.defineProperty(Document.prototype, "cookie", {
+      configurable: true,
+      enumerable: nativeCookie ? nativeCookie.enumerable : true,
+      get() {
+        const api = cookieAPI();
+        return api && TARGET_KEY ? api.get(TARGET_KEY, cookieHref()) : "";
+      },
+      set(value) {
+        const api = cookieAPI();
+        if (api && TARGET_KEY) api.set(TARGET_KEY, cookieHref(), String(value));
+      },
+    });
+  } catch {}
 })();`;
 }
 
@@ -290,9 +319,9 @@ function rewriteText(text, targetOrigin, selfOrigin) {
   return out;
 }
 
-function rewriteHTML(html, finalURL, targetOrigin, selfOrigin) {
+function rewriteHTML(html, finalURL, targetOrigin, selfOrigin, targetKey) {
   let out = rewriteText(html, targetOrigin, selfOrigin);
-  const headTags = `<script>${shimScript(finalURL)}</script>`;
+  const headTags = `<script>${shimScript(finalURL, targetKey)}</script>`;
   if (/<head(\s[^>]*)?>/i.test(out)) {
     return out.replace(/<head(\s[^>]*)?>/i, (m) => m + headTags);
   }
@@ -300,7 +329,7 @@ function rewriteHTML(html, finalURL, targetOrigin, selfOrigin) {
 }
 
 function errorResponse(message, status = 502) {
-  const html = `<!doctype html><meta charset="utf-8"><title>tunnel error</title>` +
+  const html = `<!doctype html><meta charset="utf-8"><title>tunnel error: ${escapeHTML(message)}</title>` +
     `<body style="font-family:system-ui;padding:1.5rem;color:#a12525">` +
     `<h1 style="font-size:1.1rem">Tunnel request failed</h1><p>${escapeHTML(message)}</p>`;
   return new Response(html, {
@@ -458,7 +487,7 @@ async function handle(req) {
   const contentType = headers.get("content-type") || "";
   const lowerType = contentType.toLowerCase();
   if (lowerType.includes("text/html")) {
-    const html = rewriteHTML(decoder.decode(payload), res.url || req.url, targetOrigin, selfOrigin);
+    const html = rewriteHTML(decoder.decode(payload), res.url || req.url, targetOrigin, selfOrigin, target?.key);
     payload = encoder.encode(html);
     headers.set("cache-control", "no-store");
   } else if (lowerType.startsWith("text/css")) {

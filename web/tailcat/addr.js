@@ -10,6 +10,12 @@ export function decodeBase64URL(text) {
   return out;
 }
 
+export function encodeBase64URL(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 function toBytes(v, what) {
   if (v instanceof Uint8Array) return v;
   if (Array.isArray(v)) return Uint8Array.from(v);
@@ -93,6 +99,18 @@ export function parseTCAddr(addrText) {
   };
 }
 
+// Compact storage/cache key for a target: base64url(server public key):port.
+// Falls back to the raw address when it cannot be parsed.
+export function targetKeyFromAddr(addrText, port) {
+  const raw = String(addrText || "").trim();
+  try {
+    const ci = parseTCAddr(raw);
+    return `${encodeBase64URL(ci.serverPublic)}:${port}`;
+  } catch {
+    return `${raw}:${port}`;
+  }
+}
+
 export function endpointPath(node) {
   for (const p of [node?.Endpoint, node?.Path, node?.URI]) {
     if (typeof p === "string" && p.trim()) {
@@ -109,7 +127,8 @@ export function derpNodeURL(node) {
   const hostPart = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   const port = node.DERPPort && Number(node.DERPPort) !== 443 ? `:${node.DERPPort}` : "";
   const path = endpointPath(node) || "/derp";
-  return `wss://${hostPart}${port}${path}`;
+  const scheme = node.InsecureWS ? "ws" : "wss";
+  return `${scheme}://${hostPart}${port}${path}`;
 }
 
 export function pickRegion(ci, dm) {
