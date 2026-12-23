@@ -3,6 +3,7 @@
 // popup configures the DERP map URL.
 import { tailcatPing, tailcatDial } from "./tailcat/client.js";
 import { targetKeyFromAddr } from "./tailcat/addr.js";
+import { sha1 } from "@noble/hashes/legacy.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -618,6 +619,299 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, targetKey, url
     };
   }
 }
+
+// --- WebSocket over the tailcat tunnel (shimmed in the proxied iframe) ---
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function wsBytes(data) {
+  if (data instanceof Uint8Array) return data.slice();
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+  }
+  return new Uint8Array(data).slice();
+}
+
+function encodeWSClientFrame(opcode, payload) {
+  const len = payload.length;
+  const headerLen = 2 + (len < 126 ? 0 : len < 65536 ? 2 : 8) + 4;
+  const out = new Uint8Array(headerLen + len);
+  out[0] = 0x80 | opcode;
+  let off = 1;
+  if (len < 126) {
+    out[off++] = 0x80 | len;
+  } else if (len < 65536) {
+    out[off++] = 0x80 | 126;
+    out[off++] = (len >> 8) & 0xff;
+    out[off++] = len & 0xff;
+  } else {
+    out[off++] = 0x80 | 127;
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    dv.setUint32(off, Math.floor(len / 0x100000000), false);
+    dv.setUint32(off + 4, len >>> 0, false);
+    off += 8;
+  }
+  const mask = crypto.getRandomValues(new Uint8Array(4));
+  out.set(mask, off);
+  off += 4;
+  for (let i = 0; i < len; i++) out[off + i] = payload[i] ^ mask[i & 3];
+  return out;
+}
+
+async function openTunnelWebSocket({
+  targetKey,
+  url,
+  protocols = [],
+  onopen,
+  onmessage,
+  onclose,
+  onerror,
+}) {
+  await readyPromise;
+  if (!tcState) throw new Error("no target; use ?tc=<address>:<port>");
+  const derp = currentDerp();
+  if (!validDerpURL(derp)) throw new Error("invalid DERP map URL");
+  const dm = await loadDERPMap(derp).catch(() => null);
+  const u = new URL(url);
+  const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
+  const conn = await tailcatDial({
+    addr: tcState.addr,
+    derpMapURL: derp,
+    derpMap: dm,
+    port,
+    verbose,
+  });
+
+  let selectedProtocol = "";
+  const reader = new TunnelReader(conn);
+  try {
+    const key = bytesToBase64(crypto.getRandomValues(new Uint8Array(16)));
+    const cookieHeader = tunnelCookieHeader(targetKey, u.href);
+    let req = `GET ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\n` +
+      `Upgrade: websocket\r\nConnection: Upgrade\r\n` +
+      `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n` +
+      `Origin: ${u.origin}\r\n`;
+    if (protocols.length) req += `Sec-WebSocket-Protocol: ${protocols.join(", ")}\r\n`;
+    if (cookieHeader) req += `Cookie: ${cookieHeader}\r\n`;
+    req += "\r\n";
+    if (verbose) console.log(`[tailcat ws] -> ${u.href}\n${req.trimEnd()}`);
+    await conn.write(textEncoder.encode(req));
+
+    const head = textDecoder.decode(await reader.readUntil(new Uint8Array([13, 10, 13, 10])));
+    const lines = head.split("\r\n");
+    const match = /^HTTP\/1\.[01] (\d{3})(?: (.*))?$/.exec(lines[0]);
+    if (!match) throw new Error(`unexpected WebSocket handshake response: ${lines[0]}`);
+    if (Number(match[1]) !== 101) throw new Error(`WebSocket handshake failed: HTTP ${match[1]}`);
+    const headers = new Map();
+    const setCookies = [];
+    for (const line of lines.slice(1)) {
+      const idx = line.indexOf(":");
+      if (idx <= 0) continue;
+      const name = line.slice(0, idx).trim().toLowerCase();
+      const value = line.slice(idx + 1).trim();
+      if (name === "set-cookie") setCookies.push(value);
+      headers.set(name, value);
+    }
+    if ((headers.get("upgrade") || "").toLowerCase() !== "websocket") {
+      throw new Error("WebSocket handshake missing Upgrade: websocket");
+    }
+    const expectedAccept = bytesToBase64(sha1(textEncoder.encode(key + WS_GUID)));
+    if (headers.get("sec-websocket-accept") !== expectedAccept) {
+      throw new Error("WebSocket handshake accept mismatch");
+    }
+    const protoHeader = headers.get("sec-websocket-protocol");
+    if (protoHeader) {
+      if (!protocols.includes(protoHeader)) throw new Error(`WebSocket protocol not requested: ${protoHeader}`);
+      selectedProtocol = protoHeader;
+    }
+    storeTunnelCookies(targetKey, u.href, setCookies);
+    if (verbose) console.log(`[tailcat ws] <- 101 ${u.href}`, headers);
+  } catch (err) {
+    try { conn.close(); } catch {}
+    throw err;
+  }
+
+  let closed = false;
+  let closeFrameSent = false;
+  let closeReceived = false;
+  let closeTimer = 0;
+  let writeChain = Promise.resolve();
+  let buf = reader.buf;
+  reader.buf = new Uint8Array(0);
+  let fragments = null;
+  let fragmentOpcode = 0;
+
+  const finish = (code, reason, wasClean) => {
+    if (closed) return;
+    closed = true;
+    if (closeTimer) clearTimeout(closeTimer);
+    try { conn.close(); } catch {}
+    try { onclose?.(code, reason, wasClean); } catch {}
+  };
+
+  const fail = (err) => {
+    if (closed) return;
+    try { onerror?.(err?.message || String(err)); } catch {}
+    finish(1006, "", false);
+  };
+
+  const enqueueFrame = (opcode, payload) => {
+    const frame = encodeWSClientFrame(opcode, payload);
+    writeChain = writeChain.then(() => conn.write(frame)).catch((err) => { fail(err); });
+    return writeChain;
+  };
+
+  const sendCloseFrame = (code, reason) => {
+    if (closeFrameSent) return;
+    closeFrameSent = true;
+    let payload;
+    if (code === undefined || code === null) {
+      payload = new Uint8Array(0);
+    } else {
+      const reasonBytes = textEncoder.encode(String(reason || ""));
+      const n = Math.min(reasonBytes.length, 123);
+      payload = new Uint8Array(2 + n);
+      payload[0] = (code >> 8) & 0xff;
+      payload[1] = code & 0xff;
+      payload.set(reasonBytes.subarray(0, n), 2);
+    }
+    enqueueFrame(8, payload);
+  };
+
+  const deliverMessage = (opcode, payload) => {
+    try {
+      if (opcode === 1) onmessage?.(textDecoder.decode(payload), false);
+      else onmessage?.(payload, true);
+    } catch {}
+  };
+
+  const handleFrame = (fin, opcode, payload) => {
+    if (opcode === 8) {
+      closeReceived = true;
+      let code = 1005;
+      let reason = "";
+      if (payload.length >= 2) {
+        code = (payload[0] << 8) | payload[1];
+        reason = textDecoder.decode(payload.subarray(2));
+      }
+      if (!closeFrameSent) {
+        sendCloseFrame(code === 1005 ? undefined : code, reason);
+        writeChain.then(() => finish(code, reason, true));
+      } else {
+        finish(code, reason, true);
+      }
+      return;
+    }
+    if (opcode === 9) {
+      enqueueFrame(10, payload);
+      return;
+    }
+    if (opcode === 10) return;
+    if (opcode === 0) {
+      if (!fragments) return fail(new Error("unexpected WebSocket continuation frame"));
+      fragments.push(payload);
+      if (fin) {
+        const op = fragmentOpcode;
+        const full = concatAll(fragments);
+        fragments = null;
+        fragmentOpcode = 0;
+        deliverMessage(op, full);
+      }
+      return;
+    }
+    if (opcode === 1 || opcode === 2) {
+      if (fragments) return fail(new Error("unexpected WebSocket data frame during fragmentation"));
+      if (fin) deliverMessage(opcode, payload);
+      else { fragments = [payload]; fragmentOpcode = opcode; }
+      return;
+    }
+    fail(new Error(`unsupported WebSocket opcode ${opcode}`));
+  };
+
+  const processFrames = () => {
+    while (!closed && !closeReceived) {
+      if (buf.length < 2) return;
+      const b0 = buf[0];
+      const b1 = buf[1];
+      const fin = !!(b0 & 0x80);
+      const opcode = b0 & 0x0f;
+      const masked = !!(b1 & 0x80);
+      let len = b1 & 0x7f;
+      let off = 2;
+      if (b0 & 0x70) return fail(new Error("WebSocket RSV bits set"));
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = (buf[2] << 8) | buf[3];
+        off = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const big = dv.getBigUint64(2, false);
+        if (big > BigInt(Number.MAX_SAFE_INTEGER)) return fail(new Error("WebSocket frame too large"));
+        len = Number(big);
+        off = 10;
+      }
+      let mask = null;
+      if (masked) {
+        if (buf.length < off + 4) return;
+        mask = buf.slice(off, off + 4);
+        off += 4;
+      }
+      if (buf.length < off + len) return;
+      const payload = buf.slice(off, off + len);
+      buf = buf.slice(off + len);
+      if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      handleFrame(fin, opcode, payload);
+    }
+  };
+
+  const handle = {
+    protocol: selectedProtocol,
+    sendText(text) {
+      if (!closed) enqueueFrame(1, textEncoder.encode(String(text)));
+    },
+    sendBinary(bytes) {
+      if (!closed) enqueueFrame(2, wsBytes(bytes));
+    },
+    close(code, reason) {
+      if (closed || closeFrameSent) return;
+      sendCloseFrame(code, reason);
+      closeTimer = setTimeout(() => finish(1006, "", false), 5000);
+    },
+  };
+
+  try { onopen?.(selectedProtocol, handle); } catch {}
+  processFrames();
+  (async () => {
+    try {
+      while (!closed) {
+        const chunk = await conn.read();
+        if (closed) break;
+        if (chunk === null) {
+          fail(new Error("WebSocket connection closed"));
+          break;
+        }
+        buf = concatBytes(buf, chunk);
+        processFrames();
+      }
+    } catch (err) {
+      fail(err);
+    }
+  })();
+  return handle;
+}
+
+window.__tailcatWS = {
+  open(opts) {
+    return openTunnelWebSocket(opts);
+  },
+};
 
 // --- Service worker bridge ---
 
