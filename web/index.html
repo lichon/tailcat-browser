@@ -50,6 +50,21 @@
 </div>
 <iframe id="browser-frame" class="browser-frame" title="Tunneled browser" hidden></iframe>
 
+<dialog id="auth-dialog" class="auth-dialog" aria-labelledby="auth-title">
+  <form id="auth-form" class="auth-form">
+    <h2 id="auth-title">Sign in</h2>
+    <p id="auth-target" class="auth-target"></p>
+    <label for="auth-username">Username</label>
+    <input id="auth-username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false">
+    <label for="auth-password">Password</label>
+    <input id="auth-password" name="password" type="password" autocomplete="current-password">
+    <div class="auth-actions">
+      <button id="auth-cancel" class="auth-cancel" type="button">Cancel</button>
+      <button class="auth-submit" type="submit">Sign in</button>
+    </div>
+  </form>
+</dialog>
+
 <script type="module" src="app.js"></script>
 </body>
 </html>

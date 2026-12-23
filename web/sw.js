@@ -21,6 +21,7 @@ const SKIP_HEADERS = new Set([
   "set-cookie",
   "transfer-encoding",
   "upgrade",
+  "www-authenticate",
   "x-frame-options",
 ]);
 
@@ -615,6 +616,7 @@ async function handle(req) {
     method: req.method,
     headers: [...req.headers],
     body,
+    destination: req.destination,
     followRedirects: false,
   });
   if (!res || res.error) return errorResponse(res?.error || "no response");
