@@ -289,3 +289,20 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
   the service worker shares `tailcat/addr.js` parsing.
 - E2E adds checks that cookie and static-cache keys are compact and exclude the
   raw address: 15/15 in ~1.6s.
+
+## Follow-up: WebSocket over the tailcat tunnel
+
+- `web/sw.js`: the injected iframe shim replaces `WebSocket` for URLs whose host is
+  the target (`127.0.0.1:<targetPort>`) or the app origin (`location.host`); external
+  URLs fall through to the native client. The shim provides a compatible class
+  (EventTarget, `readyState`, `protocol`, `binaryType`, `send`/`close`, handlers,
+  static/prototype constants) and delegates connections to `top.__tailcatWS`.
+- `web/app.js`: `openTunnelWebSocket` dials the target port via `tailcatDial`, sends
+  the HTTP/1.1 Upgrade (including tunnel cookie jar cookies, `Origin`, requested
+  subprotocols), validates `Sec-WebSocket-Accept` with SHA-1, stores handshake
+  `Set-Cookie`s, then relays RFC 6455 frames: masked client frames, text/binary,
+  ping/pong, fragmented messages, close handshake/timeout, and JS `document.cookie`/
+  protocol/binaryType semantics in the shim.
+- E2E target gains a minimal Node WebSocket echo/cookie server; checks target-origin
+  and app-origin URLs, `chat` subprotocol selection, text + binary echo, clean close
+  (`1000`/`bye`), and handshake cookies: 16/16 in ~1.8s.

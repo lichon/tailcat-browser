@@ -252,6 +252,158 @@ function shimScript(finalURL, targetKey) {
     };
     window.EventSource.prototype = NativeEventSource.prototype;
   }
+  const NativeWebSocket = window.WebSocket;
+  function parseWSProtocols(value) {
+    if (value === undefined || value === null) return [];
+    let list;
+    if (typeof value === "string") list = [value];
+    else if (typeof value === "object" && typeof value[Symbol.iterator] === "function") list = Array.from(value);
+    else throw new TypeError("WebSocket protocols must be a string or array");
+    const out = [];
+    for (const p of list) {
+      if (typeof p !== "string" || !/^[!#$%&'*+.^_0-9A-Za-z|~\\x60-]+$/.test(p)) {
+        throw new DOMException("Invalid WebSocket subprotocol", "SyntaxError");
+      }
+      if (out.includes(p)) throw new DOMException("Duplicate WebSocket subprotocol", "SyntaxError");
+      out.push(p);
+    }
+    return out;
+  }
+  class TailcatWebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      const rawUrl = String(url);
+      let u;
+      try { u = new URL(rawUrl); } catch { throw new DOMException("Invalid WebSocket URL", "SyntaxError"); }
+      if (u.protocol !== "ws:" && u.protocol !== "wss:") {
+        throw new DOMException("Invalid WebSocket scheme", "SyntaxError");
+      }
+      const protoList = parseWSProtocols(protocols);
+      this.url = rawUrl;
+      this.readyState = 0;
+      this.protocol = "";
+      this.extensions = "";
+      this.binaryType = "blob";
+      this.bufferedAmount = 0;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      this._handle = null;
+      this._closeCode = undefined;
+      this._closeReason = undefined;
+      const proxy = u.host === TARGET.host || u.host === location.host;
+      if (!proxy) {
+        return protocols === undefined
+          ? new NativeWebSocket(rawUrl)
+          : new NativeWebSocket(rawUrl, protocols);
+      }
+      const api = (() => {
+        try {
+          const top = window.top;
+          return top && top.__tailcatWS ? top.__tailcatWS : null;
+        } catch {
+          return null;
+        }
+      })();
+      if (!api || !TARGET_KEY) {
+        queueMicrotask(() => this._fail(new Error("tunnel WebSocket unavailable")));
+        return;
+      }
+      const targetURL = TARGET.origin + u.pathname + u.search;
+      Promise.resolve(api.open({
+        targetKey: TARGET_KEY,
+        url: targetURL,
+        protocols: protoList,
+        onopen: (protocol, handle) => {
+          if (this.readyState !== 0) {
+            try { handle.close(this._closeCode, this._closeReason); } catch {}
+            return;
+          }
+          this._handle = handle;
+          this.protocol = protocol || "";
+          this.readyState = 1;
+          this._emit("open", new Event("open"));
+        },
+        onmessage: (data, binary) => {
+          if (this.readyState === 3) return;
+          let msgData = data;
+          if (binary) {
+            const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+            const copy = new Uint8Array(bytes.length);
+            copy.set(bytes);
+            msgData = this.binaryType === "arraybuffer" ? copy.buffer : new Blob([copy]);
+          }
+          this._emit("message", new MessageEvent("message", { data: msgData, origin: TARGET.origin }));
+        },
+        onclose: (code, reason, wasClean) => {
+          if (this.readyState === 3) return;
+          this.readyState = 3;
+          this._emit("close", new CloseEvent("close", { code, reason, wasClean }));
+        },
+        onerror: () => {
+          this._emit("error", new Event("error"));
+        },
+      })).then((handle) => {
+        if (!this._handle) this._handle = handle;
+      }).catch((err) => {
+        this._fail(err);
+      });
+    }
+    _emit(type, ev) {
+      const handler = this["on" + type];
+      if (typeof handler === "function") {
+        try { handler.call(this, ev); } catch (err) { setTimeout(() => { throw err; }, 0); }
+      }
+      this.dispatchEvent(ev);
+    }
+    _fail() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this._emit("error", new Event("error"));
+      this._emit("close", new CloseEvent("close", { code: 1006, reason: "", wasClean: false }));
+    }
+    send(data) {
+      if (this.readyState === 0) throw new DOMException("WebSocket is not open", "InvalidStateError");
+      if (this.readyState !== 1 || !this._handle) return;
+      if (typeof data === "string") {
+        this._handle.sendText(data);
+      } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+        const handle = this._handle;
+        data.arrayBuffer().then((ab) => {
+          if (this._handle === handle && this.readyState === 1) handle.sendBinary(new Uint8Array(ab));
+        }).catch(() => this._emit("error", new Event("error")));
+      } else {
+        let bytes;
+        if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+        else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        else throw new TypeError("Unsupported WebSocket send data");
+        this._handle.sendBinary(bytes);
+      }
+    }
+    close(code, reason) {
+      const c = code === undefined ? undefined : Number(code);
+      const r = reason === undefined ? "" : String(reason);
+      if (c !== undefined && (!Number.isInteger(c) || (c !== 1000 && !(c >= 3000 && c <= 4999)))) {
+        throw new DOMException("Invalid close code", "InvalidAccessError");
+      }
+      if (new TextEncoder().encode(r).length > 123) {
+        throw new DOMException("Close reason too long", "SyntaxError");
+      }
+      this._closeCode = c;
+      this._closeReason = r;
+      if (this.readyState >= 2) return;
+      this.readyState = 2;
+      if (this._handle) {
+        try { this._handle.close(c, r); } catch {}
+      }
+    }
+  }
+  for (const [k, v] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3]]) {
+    TailcatWebSocket[k] = v;
+    TailcatWebSocket.prototype[k] = v;
+  }
+  window.WebSocket = TailcatWebSocket;
   const URL_ATTRS = new Set(["src", "href", "srcset", "action", "poster", "data"]);
   const nativeSetAttribute = Element.prototype.setAttribute;
   Element.prototype.setAttribute = function (name, value) {

@@ -4,6 +4,7 @@
 // browsing over DERP WebSocket), service worker static cache, target-origin
 // URL rewriting and redirect rewriting.
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -33,6 +34,31 @@ function cleanup() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function wsAccept(key) {
+  return crypto.createHash("sha1")
+    .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    .digest("base64");
+}
+
+function wsFrame(opcode, payload) {
+  const len = payload.length;
+  let head;
+  if (len < 126) {
+    head = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    head = Buffer.alloc(4);
+    head[0] = 0x80 | opcode;
+    head[1] = 126;
+    head.writeUInt16BE(len, 2);
+  } else {
+    head = Buffer.alloc(10);
+    head[0] = 0x80 | opcode;
+    head[1] = 127;
+    head.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([head, payload]);
+}
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -248,6 +274,76 @@ try {
     target.on("error", reject);
   });
   cleanupFns.push(() => target.close());
+
+  // Minimal WebSocket echo/cookie server on the target.
+  target.on("upgrade", (req, socket) => {
+    const url = new URL(req.url, `http://127.0.0.1:${targetPort}`);
+    const key = req.headers["sec-websocket-key"];
+    if (!url.pathname.startsWith("/ws/") || !key) {
+      socket.destroy();
+      return;
+    }
+    const requestedProto = String(req.headers["sec-websocket-protocol"] || "")
+      .split(",")[0].trim();
+    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${wsAccept(key)}\r\n`;
+    if (requestedProto) response += `Sec-WebSocket-Protocol: ${requestedProto}\r\n`;
+    response += "\r\n";
+    socket.write(response);
+    const sendFrame = (opcode, payload) => {
+      if (!socket.destroyed) socket.write(wsFrame(opcode, payload));
+    };
+    if (url.pathname === "/ws/cookie") {
+      sendFrame(1, Buffer.from(JSON.stringify({ cookie: req.headers.cookie || "" })));
+    }
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        if (buf.length < 2) return;
+        const opcode = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          off = 10;
+        }
+        const maskOff = off;
+        if (masked) {
+          if (buf.length < off + 4) return;
+          off += 4;
+        }
+        if (buf.length < off + len) return;
+        let payload = Buffer.from(buf.subarray(off, off + len));
+        if (masked) {
+          const mask = buf.subarray(maskOff, maskOff + 4);
+          for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3];
+        }
+        buf = buf.subarray(off + len);
+        if (opcode === 8) {
+          sendFrame(8, payload);
+          socket.end();
+          return;
+        }
+        if (opcode === 9) {
+          sendFrame(10, payload);
+          continue;
+        }
+        if (opcode === 10) continue;
+        if ((opcode === 1 || opcode === 2) && url.pathname !== "/ws/cookie") {
+          sendFrame(opcode, payload);
+        }
+      }
+    });
+    socket.on("error", () => {});
+  });
 
   // Real tailcat server forwarding to the target HTTP server.
   const mapURL = `http://127.0.0.1:${derpPorts.httpPort}/server-map.json`;
@@ -504,6 +600,53 @@ try {
   const docDeleted = await evalInFrame(`document.cookie = "js=1; Path=/; Max-Age=0"; return document.cookie;`);
   if (docDeleted.includes("js=1")) fail(`document.cookie deletion failed: ${docDeleted}`);
   ok("document.cookie reads/writes the per-target jar and honors HttpOnly");
+
+  // WebSocket: shim tunnels ws:// through the tailcat TCP connection.
+  const wsResult = JSON.parse(await evalInFrame(`
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket("ws://127.0.0.1:${targetPort}/ws/echo", "chat");
+      const out = {};
+      ws.binaryType = "arraybuffer";
+      let got = 0;
+      const timer = setTimeout(() => reject(new Error("ws timeout " + JSON.stringify(out))), 8000);
+      ws.onopen = () => {
+        out.protocol = ws.protocol;
+        out.readyState = ws.readyState;
+        ws.send("hello-ws");
+        ws.send(new Uint8Array([1, 2, 3]));
+      };
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") out.text = ev.data;
+        else out.bytes = Array.from(new Uint8Array(ev.data));
+        if (++got === 2) ws.close(1000, "bye");
+      };
+      ws.onclose = (ev) => {
+        clearTimeout(timer);
+        out.close = { code: ev.code, reason: ev.reason };
+        resolve(JSON.stringify(out));
+      };
+      ws.onerror = () => { out.error = true; };
+    });
+  `));
+  if (wsResult.error) fail("ws error event");
+  if (wsResult.protocol !== "chat") fail(`ws protocol: ${wsResult.protocol}`);
+  if (wsResult.text !== "hello-ws") fail(`ws text echo: ${wsResult.text}`);
+  if (JSON.stringify(wsResult.bytes) !== "[1,2,3]") fail(`ws binary echo: ${JSON.stringify(wsResult.bytes)}`);
+  if (wsResult.close?.code !== 1000 || wsResult.close?.reason !== "bye") {
+    fail(`ws close: ${JSON.stringify(wsResult.close)}`);
+  }
+  const wsCookie = JSON.parse(await evalInFrame(`
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket("ws://" + location.host + "/ws/cookie");
+      const timer = setTimeout(() => reject(new Error("ws cookie timeout")), 8000);
+      ws.onmessage = (ev) => { const msg = JSON.parse(ev.data); ws.close(1000, "done"); resolve(JSON.stringify(msg)); };
+      ws.onclose = () => {};
+      ws.onerror = () => reject(new Error("ws cookie error"));
+      setTimeout(() => reject(new Error("ws cookie no message")), 5000);
+    });
+  `));
+  if (!/sid=abc123/.test(wsCookie.cookie)) fail(`ws handshake cookie header: ${wsCookie.cookie}`);
+  ok("WebSocket over tunnel echoes text/binary, selects protocol, closes cleanly and sends target cookies");
 
   // A different target gets its own jar; app-origin browser cookies are never forwarded.
   await evalJS(`document.cookie = "app=leak; Path=/"`);
