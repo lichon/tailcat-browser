@@ -327,6 +327,26 @@ export async function tailcatPing(opts) {
   }
 }
 
+export async function tailcatWarm(opts) {
+  const addr = opts?.addr || "";
+  const derpMapURL = opts?.derpMapURL || "";
+  if (!addr) throw new Error("addr is required");
+  if (!derpMapURL) throw new Error("derpMapURL is required");
+  const client = getDialClient({
+    addr,
+    derpMapURL,
+    derpMap: opts.derpMap,
+    verbose: opts.verbose,
+    wsFactory: opts.wsFactory,
+  });
+  try {
+    await client.ensureSession(60000);
+  } catch (err) {
+    dropDialClient(client);
+    throw err;
+  }
+}
+
 export async function tailcatDial(opts) {
   const addr = opts?.addr || "";
   const derpMapURL = opts?.derpMapURL || "";

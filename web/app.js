@@ -1,7 +1,7 @@
 // tailcat browser: browse a service on the far end of a tailcat tunnel.
 // Query param ?tc=<tailcat address>:<port> picks the target; the gear
 // popup configures the DERP map URL.
-import { tailcatPing, tailcatDial } from "./tailcat/client.js";
+import { tailcatPing, tailcatDial, tailcatWarm } from "./tailcat/client.js";
 import { targetKeyFromAddr } from "./tailcat/addr.js";
 import { sha1 } from "@noble/hashes/legacy.js";
 
@@ -1112,6 +1112,14 @@ function showSearch(error) {
   $("tc-input").focus();
 }
 
+function warmTailcat(tc) {
+  const derp = currentDerp();
+  if (!validDerpURL(derp)) return;
+  loadDERPMap(derp)
+    .then((derpMap) => tailcatWarm({ addr: tc.addr, derpMapURL: derp, derpMap, verbose }))
+    .catch((err) => { if (verbose) console.log("[tailcat] warm failed", err?.message || String(err)); });
+}
+
 async function pingAddress(tc) {
   const derp = currentDerp();
   if (!validDerpURL(derp)) throw new Error("Enter a valid DERP map URL in settings.");
@@ -1157,6 +1165,7 @@ async function pingTarget() {
 
 async function startBrowse(tc) {
   tcState = tc;
+  warmTailcat(tc);
   $("settings-btn").hidden = true;
   setPopup(false);
   closeHistory();
@@ -1331,6 +1340,8 @@ window.addEventListener("pageshow", (event) => {
 function boot() {
   window.tcDemo.ready = true;
   resolveReady();
+  const derp = currentDerp();
+  if (validDerpURL(derp)) loadDERPMap(derp).catch(() => {});
 }
 
 boot();
