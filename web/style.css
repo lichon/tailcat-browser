@@ -305,6 +305,70 @@ button:disabled {
   background: var(--input-bg);
 }
 
+.auth-dialog {
+  width: min(22rem, calc(100vw - 32px));
+  padding: 1.25rem;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+
+.auth-dialog::backdrop {
+  background: rgba(16, 24, 40, 0.45);
+}
+
+.auth-dialog h2 {
+  margin: 0 0 0.25rem;
+  font-size: 1.05rem;
+}
+
+.auth-target {
+  margin: 0 0 0.25rem;
+  overflow-wrap: anywhere;
+  font: 0.8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--muted);
+}
+
+.auth-form label {
+  margin-top: 0.75rem;
+}
+
+.auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.auth-cancel,
+.auth-submit {
+  padding: 0.5rem 0.9rem;
+  font-size: 0.85rem;
+  border-radius: 8px;
+}
+
+.auth-cancel {
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+}
+
+.auth-cancel:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.auth-submit {
+  color: var(--accent-text);
+  background: var(--accent);
+  border: 1px solid transparent;
+}
+
+.auth-submit:hover {
+  background: var(--accent-hover);
+}
+
 .toast {
   position: fixed;
   left: 50%;

@@ -323,3 +323,19 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
   server push + fragmented frames + ping/pong, server-initiated close
   (`4001`/`server-bye`), and a mismatched `Sec-WebSocket-Accept` failing with
   error + close `1006`: 18/18 in ~1.7s.
+
+## Follow-up: per-target Basic auth (issue #1)
+
+- `web/sw.js`: added `www-authenticate` to stripped response headers so the
+  browser never prompts or caches Basic credentials under the app origin; the
+  request destination is passed to the page for auth prompting.
+- `web/app.js`: per-target credential store `tailcat-auth:<server public key>:<port>`
+  in `localStorage`; a 401 on a tunneled document opens a sign-in dialog
+  (`#auth-dialog`), saves the credentials, and reloads the frame. `Authorization:
+  Basic …` is injected only for tunneled HTTP/WebSocket requests matching that
+  target's origin; browser-supplied Basic headers are dropped.
+- `web/index.html` / `web/style.css`: sign-in dialog UI matching the app's light/dark style.
+- `scripts/e2e/basic-auth.mjs` (`pnpm test:e2e`): real local DERP + `tailcat serve` + headless Chrome:
+  14/14 checks in ~1.7s covering stripped `WWW-Authenticate`, dialog prompt, stored per-target key,
+  Basic header reaching the target, app server never seeing Authorization, and a second target
+  not receiving the first target's credentials.

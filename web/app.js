@@ -477,6 +477,40 @@ function tunnelCookieHeader(targetKey, url) {
   return matchingCookies(targetKey, url).map((c) => `${c.name}=${c.value}`).join("; ");
 }
 
+// --- Per-target Basic auth credentials ---
+// Stored per tunnel target (server public key:port). Only attached to
+// tunneled requests for that target's origin; app-origin credentials are never
+// forwarded and WWW-Authenticate is stripped by the service worker so the
+// browser never caches Basic credentials under the app origin.
+
+const AUTH_KEY_PREFIX = "tailcat-auth:";
+
+function loadCredentials(targetKey) {
+  if (!targetKey) return null;
+  try {
+    const raw = JSON.parse(localStorage.getItem(AUTH_KEY_PREFIX + targetKey) || "null");
+    if (!raw || typeof raw.username !== "string" || typeof raw.password !== "string") return null;
+    return { username: raw.username, password: raw.password };
+  } catch {
+    return null;
+  }
+}
+
+function saveCredentials(targetKey, creds) {
+  if (!targetKey) return;
+  try {
+    if (!creds) localStorage.removeItem(AUTH_KEY_PREFIX + targetKey);
+    else localStorage.setItem(AUTH_KEY_PREFIX + targetKey, JSON.stringify(creds));
+  } catch {}
+}
+
+function basicAuthHeader({ username, password }) {
+  const bytes = textEncoder.encode(`${username}:${password}`);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return `Basic ${btoa(bin)}`;
+}
+
 // Same-origin API used by the injected iframe shim for document.cookie.
 window.__tailcatCookies = {
   get(targetKey, href) {
@@ -567,10 +601,12 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, targetKey, url
   let currentURL = String(url);
   let currentMethod = method;
   let currentBody = body;
+  const targetOrigin = tcState ? new URL(tcState.targetURL).origin : null;
   for (let redirects = 0; ; redirects++) {
     const u = new URL(currentURL);
     const port = Number(u.port) || (u.protocol === "https:" ? 443 : 80);
     const conn = await tailcatDial({ addr, derpMapURL, derpMap, port, verbose });
+    const creds = targetKey && u.origin === targetOrigin ? loadCredentials(targetKey) : null;
     let res;
     try {
       let head = `${currentMethod} ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\n` +
@@ -578,8 +614,12 @@ async function httpRequestOverTunnel({ derpMapURL, derpMap, addr, targetKey, url
       for (const [name, value] of headers) {
         const lower = name.toLowerCase();
         if (["host", "connection", "accept-encoding", "content-length", "origin", "cookie"].includes(lower)) continue;
+        // Never forward browser-cached Basic credentials; the per-target
+        // credential (if any) replaces them below.
+        if (lower === "authorization" && (/^basic\b/i.test(String(value).trim()) || creds)) continue;
         head += `${name}: ${value}\r\n`;
       }
+      if (creds) head += `Authorization: ${basicAuthHeader(creds)}\r\n`;
       const cookieHeader = tunnelCookieHeader(targetKey, currentURL);
       if (cookieHeader) head += `Cookie: ${cookieHeader}\r\n`;
       const hasBody = currentBody && currentBody.length > 0;
@@ -697,6 +737,10 @@ async function openTunnelWebSocket({
       `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n` +
       `Origin: ${u.origin}\r\n`;
     if (protocols.length) req += `Sec-WebSocket-Protocol: ${protocols.join(", ")}\r\n`;
+    const wsCreds = targetKey && tcState && u.origin === new URL(tcState.targetURL).origin
+      ? loadCredentials(targetKey)
+      : null;
+    if (wsCreds) req += `Authorization: ${basicAuthHeader(wsCreds)}\r\n`;
     if (cookieHeader) req += `Cookie: ${cookieHeader}\r\n`;
     req += "\r\n";
     if (verbose) console.log(`[tailcat ws] -> ${u.href}\n${req.trimEnd()}`);
@@ -970,6 +1014,9 @@ async function tunnelFetch(request) {
     body: request.body || null,
     followRedirects: request.followRedirects !== false,
   });
+  if (res.status === 401 && (request.destination === "iframe" || request.destination === "document")) {
+    promptForCredentials();
+  }
   return {
     status: res.status,
     statusText: res.statusText,
@@ -1275,6 +1322,44 @@ $("browser-frame").addEventListener("load", () => {
   metadataTimer = setTimeout(() => {
     if (!$("browser-frame").hidden && tcState) applyPageMetadata();
   }, 3000);
+});
+
+// --- Per-target Basic auth dialog ---
+
+function promptForCredentials() {
+  const dialog = $("auth-dialog");
+  if (!tcState || dialog.open) return;
+  const creds = loadCredentials(targetKeyOf(tcState));
+  $("auth-target").textContent = `127.0.0.1:${tcState.port}`;
+  $("auth-username").value = creds ? creds.username : "";
+  $("auth-password").value = "";
+  dialog.showModal();
+  if (creds) $("auth-password").focus();
+  else $("auth-username").focus();
+}
+
+$("auth-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (!tcState) return;
+  saveCredentials(targetKeyOf(tcState), {
+    username: $("auth-username").value,
+    password: $("auth-password").value,
+  });
+  $("auth-dialog").close();
+  try {
+    $("browser-frame").contentWindow.location.reload();
+  } catch {
+    const target = new URL(tcState.targetURL);
+    $("browser-frame").src = target.pathname + target.search + target.hash;
+  }
+});
+
+$("auth-cancel").addEventListener("click", () => {
+  $("auth-dialog").close();
+});
+
+$("auth-dialog").addEventListener("close", () => {
+  $("auth-password").value = "";
 });
 
 // --- Settings popup ---
