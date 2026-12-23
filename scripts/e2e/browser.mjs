@@ -41,19 +41,20 @@ function wsAccept(key) {
     .digest("base64");
 }
 
-function wsFrame(opcode, payload) {
+function wsFrame(opcode, payload, fin = true) {
   const len = payload.length;
+  const b0 = (fin ? 0x80 : 0) | opcode;
   let head;
   if (len < 126) {
-    head = Buffer.from([0x80 | opcode, len]);
+    head = Buffer.from([b0, len]);
   } else if (len < 65536) {
     head = Buffer.alloc(4);
-    head[0] = 0x80 | opcode;
+    head[0] = b0;
     head[1] = 126;
     head.writeUInt16BE(len, 2);
   } else {
     head = Buffer.alloc(10);
-    head[0] = 0x80 | opcode;
+    head[0] = b0;
     head[1] = 127;
     head.writeBigUInt64BE(BigInt(len), 2);
   }
@@ -285,17 +286,32 @@ try {
     }
     const requestedProto = String(req.headers["sec-websocket-protocol"] || "")
       .split(",")[0].trim();
+    const accept = url.pathname === "/ws/bad-accept" ? "bogus-accept" : wsAccept(key);
     let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
       "Connection: Upgrade\r\n" +
-      `Sec-WebSocket-Accept: ${wsAccept(key)}\r\n`;
+      `Sec-WebSocket-Accept: ${accept}\r\n`;
     if (requestedProto) response += `Sec-WebSocket-Protocol: ${requestedProto}\r\n`;
     response += "\r\n";
     socket.write(response);
-    const sendFrame = (opcode, payload) => {
-      if (!socket.destroyed) socket.write(wsFrame(opcode, payload));
+    const sendFrame = (opcode, payload, fin = true) => {
+      if (!socket.destroyed) socket.write(wsFrame(opcode, payload, fin));
     };
+    let serverClosed = false;
     if (url.pathname === "/ws/cookie") {
       sendFrame(1, Buffer.from(JSON.stringify({ cookie: req.headers.cookie || "" })));
+    }
+    if (url.pathname === "/ws/push") {
+      sendFrame(1, Buffer.from("first"));
+      sendFrame(1, Buffer.from("frag-"), false);
+      sendFrame(0, Buffer.from("ment"));
+      sendFrame(9, Buffer.from("pp"));
+    }
+    if (url.pathname === "/ws/close") {
+      const payload = Buffer.alloc(2 + Buffer.byteLength("server-bye"));
+      payload.writeUInt16BE(4001, 0);
+      payload.write("server-bye", 2);
+      serverClosed = true;
+      sendFrame(8, payload);
     }
     let buf = Buffer.alloc(0);
     socket.on("data", (chunk) => {
@@ -328,7 +344,7 @@ try {
         }
         buf = buf.subarray(off + len);
         if (opcode === 8) {
-          sendFrame(8, payload);
+          if (!serverClosed) sendFrame(8, payload);
           socket.end();
           return;
         }
@@ -336,8 +352,13 @@ try {
           sendFrame(10, payload);
           continue;
         }
-        if (opcode === 10) continue;
-        if ((opcode === 1 || opcode === 2) && url.pathname !== "/ws/cookie") {
+        if (opcode === 10) {
+          if (url.pathname === "/ws/push") {
+            sendFrame(1, Buffer.from(JSON.stringify({ pong: payload.toString() })));
+          }
+          continue;
+        }
+        if ((opcode === 1 || opcode === 2) && url.pathname === "/ws/echo") {
           sendFrame(opcode, payload);
         }
       }
@@ -647,6 +668,84 @@ try {
   `));
   if (!/sid=abc123/.test(wsCookie.cookie)) fail(`ws handshake cookie header: ${wsCookie.cookie}`);
   ok("WebSocket over tunnel echoes text/binary, selects protocol, closes cleanly and sends target cookies");
+
+  // Default binaryType blob, server-initiated messages, fragmentation, ping/pong and server close.
+  const wsBlob = JSON.parse(await evalInFrame(`
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket("ws://127.0.0.1:${targetPort}/ws/echo");
+      const timer = setTimeout(() => reject(new Error("ws blob timeout")), 8000);
+      ws.onopen = () => ws.send(new Uint8Array([9, 8, 7]));
+      ws.onmessage = (ev) => {
+        const isBlob = typeof Blob !== "undefined" && ev.data instanceof Blob;
+        const binaryType = ws.binaryType;
+        const read = isBlob ? ev.data.arrayBuffer() : Promise.resolve(ev.data);
+        read.then((raw) => {
+          clearTimeout(timer);
+          ws.close(1000, "blob");
+          resolve(JSON.stringify({ isBlob, binaryType, bytes: [...new Uint8Array(raw)] }));
+        });
+      };
+      ws.onerror = () => reject(new Error("ws blob error"));
+    });
+  `));
+  if (!wsBlob.isBlob || wsBlob.binaryType !== "blob") fail(`ws default binaryType blob: ${JSON.stringify(wsBlob)}`);
+  if (JSON.stringify(wsBlob.bytes) !== "[9,8,7]") fail(`ws blob bytes: ${JSON.stringify(wsBlob.bytes)}`);
+  const wsPush = JSON.parse(await evalInFrame(`
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket("ws://127.0.0.1:${targetPort}/ws/push");
+      const out = { messages: [] };
+      const timer = setTimeout(() => reject(new Error("ws push timeout " + JSON.stringify(out))), 8000);
+      ws.onmessage = (ev) => {
+        out.messages.push(ev.data);
+        if (out.messages.length === 3) ws.close(1000, "push-done");
+      };
+      ws.onclose = (ev) => {
+        clearTimeout(timer);
+        out.close = { code: ev.code, reason: ev.reason };
+        resolve(JSON.stringify(out));
+      };
+      ws.onerror = () => reject(new Error("ws push error " + JSON.stringify(out)));
+    });
+  `));
+  if (JSON.stringify(wsPush.messages) !== JSON.stringify(["first", "frag-ment", '{"pong":"pp"}'])) {
+    fail(`ws server push/fragments/pong: ${JSON.stringify(wsPush.messages)}`);
+  }
+  if (wsPush.close?.code !== 1000 || wsPush.close?.reason !== "push-done") {
+    fail(`ws push close: ${JSON.stringify(wsPush.close)}`);
+  }
+  const wsServerClose = JSON.parse(await evalInFrame(`
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket("ws://127.0.0.1:${targetPort}/ws/close");
+      const timer = setTimeout(() => reject(new Error("ws server close timeout")), 8000);
+      ws.onerror = () => {};
+      ws.onclose = (ev) => {
+        clearTimeout(timer);
+        resolve(JSON.stringify({ code: ev.code, reason: ev.reason, wasClean: ev.wasClean }));
+      };
+    });
+  `));
+  if (wsServerClose.code !== 4001 || wsServerClose.reason !== "server-bye" || !wsServerClose.wasClean) {
+    fail(`ws server-initiated close: ${JSON.stringify(wsServerClose)}`);
+  }
+  ok("WebSocket handles Blob binaryType, server push, fragmented frames, ping/pong and server-initiated close");
+
+  const wsBadAccept = JSON.parse(await evalInFrame(`
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket("ws://127.0.0.1:${targetPort}/ws/bad-accept");
+      const out = { error: false };
+      const timer = setTimeout(() => reject(new Error("ws bad-accept timeout")), 8000);
+      ws.onerror = () => { out.error = true; };
+      ws.onclose = (ev) => {
+        clearTimeout(timer);
+        out.close = { code: ev.code, wasClean: ev.wasClean };
+        resolve(JSON.stringify(out));
+      };
+    });
+  `));
+  if (!wsBadAccept.error || wsBadAccept.close?.code !== 1006 || wsBadAccept.close?.wasClean) {
+    fail(`ws bad accept handshake: ${JSON.stringify(wsBadAccept)}`);
+  }
+  ok("WebSocket rejects a mismatched Sec-WebSocket-Accept with error and close 1006");
 
   // A different target gets its own jar; app-origin browser cookies are never forwarded.
   await evalJS(`document.cookie = "app=leak; Path=/"`);

@@ -306,3 +306,20 @@ ok 12 browser-in-browser loaded /hello over DERP (hijacked /__derp/, relay hits 
 - E2E target gains a minimal Node WebSocket echo/cookie server; checks target-origin
   and app-origin URLs, `chat` subprotocol selection, text + binary echo, clean close
   (`1000`/`bye`), and handshake cookies: 16/16 in ~1.8s.
+
+## Follow-up: WebSocket dev test target
+
+- `scripts/dev-ws.mjs` (`pnpm dev:ws`) starts the local DERP relay, an
+  in-process WebSocket test target (test page + `/ws/echo`, `/ws/cookie`,
+  `/ws/ticker`), a `tailcat serve` (short address, so the browser resolves the
+  plain `ws://` `client-map.json` relay instead of the embedded TLS node), and
+  the dev server, then opens `/?tc=…&derp=…` in the browser (`--no-open` skips).
+- `scripts/dev-ws-page.html` is the tunneled test UI: connect/disconnect,
+  subprotocol/binaryType controls, text/binary send, cookie check, event log.
+- Verified in the dev web app: echo text + binary, `chat` subprotocol, clean
+  close (`1000`/`bye`), cookie jar handshake (`devws=hello; clientjs=1`), and
+  server-pushed ticker messages.
+- E2E (`scripts/e2e/browser.mjs`) now also checks default `Blob` binaryType,
+  server push + fragmented frames + ping/pong, server-initiated close
+  (`4001`/`server-bye`), and a mismatched `Sec-WebSocket-Accept` failing with
+  error + close `1006`: 18/18 in ~1.7s.
