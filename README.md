@@ -16,10 +16,10 @@ pnpm start     # http://127.0.0.1:8080
 ### Cloudflare Workers deploy
 
 ```bash
-pnpm deploy    # build dist/, then cf deploy
+pnpm deploy    # build dist/, then pnpm dlx cf@1.1.0 deploy dist
 ```
 
-`cloudflare.config.ts` defines the `tailcat-browser` Worker with Workers Assets from `dist/` (via the `wrangler.config.ts` `assetsDirectory` setting for cf's Wrangler bundler). `worker/src/index.js` serves the assets and `/__derp/sw.js`.
+`cloudflare.config.ts` defines the `tailcat-browser` assets-only Worker from `dist/`. There is no worker script: everything (including the service worker at `/sw.js`) is served as a static asset. `cf` is fetched on demand by `pnpm dlx`, so the repo has no Cloudflare toolchain (and no `workerd` binary) installed.
 
 Open the page with a target:
 
@@ -113,4 +113,3 @@ Experimental hybrid post-quantum (ML-KEM-768) addresses (`y` flag in the CBOR ad
 | `scripts/serve.mjs` | Static server |
 | `scripts/localderp.mjs` | Local WS-only DERP relay (no TLS; map endpoints + minimal STUN) for `pnpm dev:ws` |
 | `scripts/dev-ws.mjs` / `scripts/dev-ws-page.html` | WebSocket test target playground (`pnpm dev:ws`) |
-| `worker/` | Cloudflare Worker entry for static assets + `/__derp/sw.js` |
