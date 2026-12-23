@@ -11,6 +11,8 @@ pnpm start     # http://127.0.0.1:8080
 
 `pnpm dev` builds and starts the server in one step. The server prints its URL on startup; pass `--port` / `--host` to override the defaults (`127.0.0.1:8080`).
 
+`pnpm dev:ws` starts a local DERP relay, a WebSocket test target (`/ws/echo`, `/ws/cookie`, `/ws/ticker` + a browser test page), `tailcat serve`, and the dev server, then opens the target through the dev web app (`--no-open` skips the browser).
+
 ### Cloudflare Workers deploy
 
 ```bash
@@ -107,7 +109,7 @@ Experimental hybrid post-quantum (ML-KEM-768) addresses (`y` flag in the CBOR ad
 pnpm test:e2e
 ```
 
-Runs `scripts/e2e/browser.mjs`: starts a local DERP relay (`scripts/e2e/localderp`, Go helper using `tailscale.com/derp/derpserver`), a real `tailcat serve` target, the app server, and headless Chrome (CDP). It checks JS tailcat ping, browsing through the tunnel, target-origin URL rewriting, redirect rewriting, static cache hits (`X-Tailcat-Cache: HIT`), default cache headers, and no-store bypass. Requires the `tailcat` CLI, Go (to build the local DERP helper if missing), and Chrome/Edge.
+Runs `scripts/e2e/browser.mjs`: starts a local DERP relay (`scripts/e2e/localderp`, Go helper using `tailscale.com/derp/derpserver`), a real `tailcat serve` target, the app server, and headless Chrome (CDP). It checks JS tailcat ping, browsing through the tunnel, target-origin URL rewriting, redirect rewriting, static cache hits (`X-Tailcat-Cache: HIT`), default cache headers, no-store bypass, cookie jar rules, and WebSocket over the tunnel (echo, subprotocols, push/fragmentation/ping-pong, close, handshake cookies). Requires the `tailcat` CLI, Go (to build the local DERP helper if missing), and Chrome/Edge.
 
 ## Layout
 

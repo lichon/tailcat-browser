@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebSocket test</title>
+<link id="page-icon" rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.96em' font-size='90'>🔌</text></svg>">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --text: #1b1f24;
+    --muted: #5c6672;
+    --border: #d8dee6;
+    --input-bg: #ffffff;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-text: #ffffff;
+    --ok: #0f6b3d;
+    --ok-bg: color-mix(in srgb, #16a34a 14%, transparent);
+    --warn: #8a5a00;
+    --warn-bg: color-mix(in srgb, #d97706 16%, transparent);
+    --err: #a12525;
+    --err-bg: color-mix(in srgb, #dc2626 14%, transparent);
+    --idle: #5c6672;
+    --idle-bg: color-mix(in srgb, #64748b 14%, transparent);
+    --code-bg: color-mix(in srgb, currentColor 8%, transparent);
+    --shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 10px 30px rgba(16, 24, 40, 0.10);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101317;
+      --panel: #171b21;
+      --text: #e8ebef;
+      --muted: #9aa5b1;
+      --border: #2b323c;
+      --input-bg: #11151a;
+      --accent: #4f8cff;
+      --accent-hover: #3f7df0;
+      --accent-text: #08101f;
+      --ok: #7fe0a8;
+      --warn: #fbbf24;
+      --err: #ff9d9d;
+      --idle: #9aa5b1;
+      --code-bg: color-mix(in srgb, currentColor 12%, transparent);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.9rem 1.1rem;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  header h1 { font-size: 1rem; margin: 0; font-weight: 700; }
+  .status {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.8rem;
+    font-weight: 700;
+    padding: 0.25rem 0.65rem;
+    border-radius: 999px;
+    color: var(--idle);
+    background: var(--idle-bg);
+  }
+  .status::before {
+    content: "";
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .status[data-state="OPEN"] { color: var(--ok); background: var(--ok-bg); }
+  .status[data-state="CONNECTING"],
+  .status[data-state="CLOSING"] { color: var(--warn); background: var(--warn-bg); }
+  .status[data-state="ERROR"] { color: var(--err); background: var(--err-bg); }
+  main {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 1rem;
+    padding: 1rem;
+    max-width: 1200px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  @media (max-width: 760px) {
+    main { grid-template-columns: minmax(0, 1fr); overflow: auto; }
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+    padding: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    min-height: 0;
+  }
+  .panel h2 {
+    margin: 0;
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  label {
+    display: block;
+    font-weight: 600;
+    font-size: 0.82rem;
+    margin-bottom: 0.3rem;
+    color: var(--muted);
+  }
+  input, select {
+    width: 100%;
+    padding: 0.55rem 0.65rem;
+    font: 0.85rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--text);
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    outline: none;
+  }
+  input:focus-visible, select:focus-visible {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent);
+  }
+  button {
+    font: inherit;
+    font-weight: 600;
+    font-size: 0.85rem;
+    cursor: pointer;
+    padding: 0.55rem 0.9rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 6%, var(--panel)); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  button.danger { color: var(--err); }
+  .row { display: flex; gap: 0.5rem; align-items: stretch; }
+  .row > input { flex: 1; min-width: 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .chip {
+    padding: 0.25rem 0.6rem;
+    font-size: 0.78rem;
+    border-radius: 999px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .meta {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.3rem 0.75rem;
+    font-size: 0.82rem;
+  }
+  .meta dt { color: var(--muted); font-weight: 600; }
+  .meta dd {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow-wrap: anywhere;
+  }
+  .hint { font-size: 0.8rem; color: var(--muted); margin: 0; }
+  .log {
+    flex: 1;
+    min-height: 220px;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--input-bg);
+    padding: 0.5rem;
+    font: 0.78rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .log-empty { color: var(--muted); padding: 0.35rem 0.25rem; }
+  .entry {
+    display: grid;
+    grid-template-columns: 4.6em 5.2em 1fr;
+    gap: 0.5rem;
+    padding: 0.15rem 0.25rem;
+    border-radius: 5px;
+  }
+  .entry + .entry { margin-top: 1px; }
+  .entry .time { color: var(--muted); }
+  .entry .kind { font-weight: 700; }
+  .entry.in .kind { color: var(--ok); }
+  .entry.out .kind { color: var(--accent); }
+  .entry.ev .kind { color: var(--warn); }
+  .entry.err .kind { color: var(--err); }
+  .entry .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log-toolbar { display: flex; align-items: center; gap: 0.5rem; }
+  .log-toolbar h2 { flex: 1; }
+  code { background: var(--code-bg); padding: 0.05rem 0.3rem; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>WebSocket test target</h1>
+  <span id="status" class="status" data-state="CLOSED">CLOSED</span>
+</header>
+<main>
+  <section class="panel">
+    <h2>Connection</h2>
+    <div>
+      <label for="url">WebSocket URL</label>
+      <div class="row">
+        <input id="url" type="text" spellcheck="false" autocomplete="off">
+        <button id="connect" class="primary" type="button">Connect</button>
+        <button id="disconnect" class="danger" type="button" disabled>Close</button>
+      </div>
+    </div>
+    <div class="chips" aria-label="Presets">
+      <button class="chip" type="button" data-path="/ws/echo">Echo</button>
+      <button class="chip" type="button" data-path="/ws/cookie">Cookies</button>
+      <button class="chip" type="button" data-path="/ws/ticker">Ticker</button>
+    </div>
+    <div>
+      <label for="protocols">Subprotocols (comma separated)</label>
+      <input id="protocols" type="text" spellcheck="false" autocomplete="off" value="chat">
+    </div>
+    <dl class="meta">
+      <dt>readyState</dt><dd id="ready-state">3</dd>
+      <dt>protocol</dt><dd id="protocol">—</dd>
+      <dt>binaryType</dt>
+      <dd>
+        <select id="binary-type" aria-label="binaryType">
+          <option value="blob">blob</option>
+          <option value="arraybuffer">arraybuffer</option>
+        </select>
+      </dd>
+    </dl>
+    <div>
+      <label for="message">Message</label>
+      <div class="row">
+        <input id="message" type="text" spellcheck="false" autocomplete="off" placeholder="Type a message, then send" value="hello">
+        <button id="send" type="button" disabled>Send</button>
+        <button id="send-binary" type="button" disabled>Binary</button>
+      </div>
+    </div>
+    <div class="row">
+      <button id="set-cookie" type="button">Set JS cookie</button>
+      <span class="hint">The target sets <code>devws=hello</code>; the server reports received cookies on <code>/ws/cookie</code>.</span>
+    </div>
+  </section>
+  <section class="panel">
+    <div class="log-toolbar">
+      <h2>Event log</h2>
+      <button id="clear" type="button">Clear</button>
+    </div>
+    <div id="log" class="log" role="log" aria-live="polite">
+      <div class="log-empty">No events yet.</div>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const urlInput = $("url");
+  const protoInput = $("protocols");
+  const statusEl = $("status");
+  const logEl = $("log");
+  const connectBtn = $("connect");
+  const disconnectBtn = $("disconnect");
+  const sendBtn = $("send");
+  const sendBinaryBtn = $("send-binary");
+  let ws = null;
+  let connecting = false;
+
+  urlInput.value = `ws://${location.host}/ws/echo`;
+
+  function setStatus(state) {
+    statusEl.textContent = state;
+    statusEl.dataset.state = state;
+  }
+  function updateMeta() {
+    $("ready-state").textContent = ws ? String(ws.readyState) : "3";
+    $("protocol").textContent = ws && ws.protocol ? ws.protocol : "—";
+    $("binary-type").value = ws ? ws.binaryType : "blob";
+  }
+  function updateButtons() {
+    const open = ws && ws.readyState === 1;
+    connectBtn.disabled = connecting || (ws && ws.readyState <= 1);
+    disconnectBtn.disabled = !ws || ws.readyState >= 2;
+    sendBtn.disabled = !open;
+    sendBinaryBtn.disabled = !open;
+  }
+  function formatData(data) {
+    if (typeof data === "string") return `text(${data.length}): ${JSON.stringify(data)}`;
+    if (data instanceof ArrayBuffer) {
+      return `binary(${data.byteLength}): [${Array.from(new Uint8Array(data)).join(", ")}]`;
+    }
+    if (typeof Blob !== "undefined" && data instanceof Blob) {
+      return `blob(${data.size}): reading…`;
+    }
+    return String(data);
+  }
+  function appendEntry(cls, kind, text, bodyEl) {
+    const empty = logEl.querySelector(".log-empty");
+    if (empty) empty.remove();
+    const row = document.createElement("div");
+    row.className = `entry ${cls}`;
+    const time = document.createElement("span");
+    time.className = "time";
+    time.textContent = new Date().toLocaleTimeString([], { hour12: false });
+    const kindEl = document.createElement("span");
+    kindEl.className = "kind";
+    kindEl.textContent = kind;
+    const body = bodyEl || document.createElement("span");
+    body.className = "body";
+    if (text !== undefined) body.textContent = text;
+    row.append(time, kindEl, body);
+    logEl.append(row);
+    logEl.scrollTop = logEl.scrollHeight;
+    return body;
+  }
+  function log(cls, kind, text) {
+    appendEntry(cls, kind, text);
+  }
+  function logBlob(kind, blob) {
+    const body = appendEntry("in", kind, `blob(${blob.size}): reading…`);
+    blob.arrayBuffer().then((ab) => {
+      body.textContent = `binary(${ab.byteLength}): [${Array.from(new Uint8Array(ab)).join(", ")}]`;
+      logEl.scrollTop = logEl.scrollHeight;
+    });
+  }
+
+  $("clear").addEventListener("click", () => {
+    logEl.replaceChildren();
+    const empty = document.createElement("div");
+    empty.className = "log-empty";
+    empty.textContent = "No events yet.";
+    logEl.append(empty);
+  });
+
+  document.querySelectorAll(".chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      urlInput.value = `ws://${location.host}${chip.dataset.path}`;
+    });
+  });
+
+  $("binary-type").addEventListener("change", (ev) => {
+    if (ws) ws.binaryType = ev.target.value;
+    updateMeta();
+  });
+
+  $("set-cookie").addEventListener("click", () => {
+    document.cookie = "clientjs=1; Path=/";
+    log("ev", "cookie", `document.cookie = ${JSON.stringify(document.cookie)}`);
+  });
+
+  function connect() {
+    if (ws && ws.readyState <= 1) return;
+    const url = urlInput.value.trim();
+    if (!url) return;
+    const rawProtocols = protoInput.value.split(",").map((p) => p.trim()).filter(Boolean);
+    let sock;
+    try {
+      sock = rawProtocols.length ? new WebSocket(url, rawProtocols) : new WebSocket(url);
+    } catch (err) {
+      log("err", "error", `constructor: ${err.message}`);
+      setStatus("ERROR");
+      return;
+    }
+    ws = sock;
+    connecting = true;
+    setStatus("CONNECTING");
+    updateMeta();
+    updateButtons();
+    log("ev", "connecting", url);
+
+    sock.onopen = () => {
+      connecting = false;
+      setStatus("OPEN");
+      updateMeta();
+      updateButtons();
+      log("ev", "open", `protocol=${JSON.stringify(sock.protocol)}`);
+    };
+    sock.onmessage = (ev) => {
+      updateMeta();
+      if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+        logBlob("message", ev.data);
+      } else {
+        log("in", "message", formatData(ev.data));
+      }
+    };
+    sock.onerror = () => {
+      log("err", "error", "WebSocket error event");
+    };
+    sock.onclose = (ev) => {
+      connecting = false;
+      setStatus(ev.wasClean ? "CLOSED" : "ERROR");
+      updateMeta();
+      updateButtons();
+      log("ev", "close", `code=${ev.code} reason=${JSON.stringify(ev.reason)} wasClean=${ev.wasClean}`);
+    };
+  }
+
+  connectBtn.addEventListener("click", connect);
+  urlInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") connect();
+  });
+
+  disconnectBtn.addEventListener("click", () => {
+    if (!ws || ws.readyState >= 2) return;
+    setStatus("CLOSING");
+    updateButtons();
+    log("ev", "closing", "ws.close(1000, \"bye\")");
+    ws.close(1000, "bye");
+  });
+
+  function sendText() {
+    if (!ws || ws.readyState !== 1) return;
+    const text = $("message").value;
+    log("out", "send", `text: ${JSON.stringify(text)}`);
+    ws.send(text);
+  }
+  sendBtn.addEventListener("click", sendText);
+  $("message").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") sendText();
+  });
+  sendBinaryBtn.addEventListener("click", () => {
+    if (!ws || ws.readyState !== 1) return;
+    const bytes = new Uint8Array(16);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = i;
+    log("out", "send", `binary(16): [${Array.from(bytes).join(", ")}]`);
+    ws.send(bytes);
+  });
+
+  updateButtons();
+  log("ev", "ready", `origin=${location.origin} host=${location.host}`);
+})();
+</script>
+</body>
+</html>
