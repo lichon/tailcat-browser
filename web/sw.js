@@ -481,6 +481,17 @@ function rewriteHTML(html, finalURL, targetOrigin, selfOrigin, targetKey) {
   return headTags + out;
 }
 
+// Responses synthesized from the tunnel live under the app origin, so their
+// paths can collide with the app's own assets (e.g. /app.js, /style.css).
+// Never let the browser HTTP cache store them under the app origin; static
+// caching is handled explicitly via Cache Storage.
+function browserSafeHeaders(headers) {
+  const out = new Headers(headers);
+  out.set("cache-control", "no-store");
+  out.delete("expires");
+  return out;
+}
+
 function errorResponse(message, status = 502) {
   const html = `<!doctype html><meta charset="utf-8"><title>tunnel error: ${escapeHTML(message)}</title>` +
     `<body style="font-family:system-ui;padding:1.5rem;color:#a12525">` +
@@ -562,7 +573,7 @@ async function cacheLookup(target, request) {
     await cache.delete(key).catch(() => {});
     return null;
   }
-  const headers = new Headers(cached.headers);
+  const headers = browserSafeHeaders(cached.headers);
   headers.delete(EXPIRES_HEADER);
   headers.set("X-Tailcat-Cache", "HIT");
   const body = await cached.arrayBuffer();
@@ -663,7 +674,7 @@ async function handle(req) {
     });
     if (storedHeaders) {
       // Return the stored representation (with default cache header added).
-      const outHeaders = new Headers(storedHeaders);
+      const outHeaders = browserSafeHeaders(storedHeaders);
       outHeaders.delete(EXPIRES_HEADER);
       outHeaders.set("X-Tailcat-Cache", "MISS");
       return new Response(payload, {
@@ -679,7 +690,7 @@ async function handle(req) {
   return new Response(payload, {
     status: res.status,
     statusText: res.statusText || "",
-    headers,
+    headers: browserSafeHeaders(headers),
   });
 }
 
