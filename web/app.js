@@ -12,7 +12,6 @@ const STORAGE_KEY = "tailcat-browser-config";
 const HISTORY_KEY = "tailcat-browser-history";
 const HISTORY_LIMIT = 20;
 const DEFAULT_TITLE = "tailcat browser";
-const PREFIX = "/__derp/";
 const params = new URLSearchParams(location.search);
 const verbose = params.has("verbose");
 const DEFAULT_ICON = $("page-icon").getAttribute("href");
@@ -922,7 +921,7 @@ async function ensureBrowserServiceWorker() {
       await existing.unregister().catch(() => {});
     }
   }
-  const reg = await navigator.serviceWorker.register(PREFIX + "sw.js", { scope: "/" });
+  const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
   const targetInfo = tcState ? {
     target: targetKeyOf(tcState),
     origin: new URL(tcState.targetURL).origin,

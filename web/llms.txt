@@ -20,7 +20,7 @@ The app is a static page bundled with esbuild (`web/app.js` + `web/tailcat/*` + 
 
 - `/` — browser-in-the-browser UI
 - `/llms.txt` — this file
-- `/__derp/sw.js` — service worker script registered with scope `/` that tunnels requests from the embedded browser
+- `/sw.js` — service worker script registered with scope `/` that tunnels requests from the embedded browser
 
 ## How it works
 
@@ -34,7 +34,7 @@ The app is a static page bundled with esbuild (`web/app.js` + `web/tailcat/*` + 
 - `web/app.js`: UI, `?tc=` route, search/history/settings, page title/favicon sync, HTTP/1.1-over-tunnel client (chunked and content-length bodies, redirects, request bodies, cookie jar), and WebSocket-over-tunnel bridge using `tailcatDial`.
 - Legacy tailcat ≤ v0.2.0 addresses (no separate disco key) and addresses without a PSK work.
 - Browsers cannot use UDP, so only DERP relays are used; direct tailcat paths and WebRTC media are not available.
-- Deployed as a Cloudflare Worker with Workers Assets; `worker/src/index.js` serves static assets and `/__derp/sw.js`.
+- Deployed as static assets on Cloudflare (assets-only Worker); no server-side code.
 
 ## Source
 

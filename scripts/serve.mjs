@@ -21,6 +21,7 @@ const STATIC = {
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
   "/llms.txt": ["llms.txt", "text/plain; charset=utf-8"],
+  "/sw.js": ["sw.js", "text/javascript; charset=utf-8"],
 };
 
 if (!fs.existsSync(path.join(dist, "app.js"))) {
@@ -40,15 +41,6 @@ const server = http.createServer((req, res) => {
     return;
   }
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-
-  if (url.pathname === "/__derp/sw.js") {
-    sendFile(res, path.join(dist, "sw.js"), {
-      "Content-Type": "text/javascript; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Service-Worker-Allowed": "/",
-    });
-    return;
-  }
 
   const entry = STATIC[url.pathname];
   if (entry) {
