@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Dev playground for WebSocket over the tunnel: local DERP relay, a WebSocket
-// test target, a real `tailcat serve` in front of it, and the dev web app,
-// opened at ?tc=<address>:<port>&derp=<client map>.
+// Dev playground for WebSocket over the tunnel: local Node DERP relay, a
+// WebSocket test target, a real `tailcat serve` in front of it, and the dev
+// web app, opened at ?tc=<address>:<port>&derp=<client map>.
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -65,9 +65,14 @@ function findTailcat() {
   return "tailcat";
 }
 
-function spawnCmd(cmd, argv) {
+function spawnCmd(cmd, argv, env) {
   const needShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd);
-  return spawn(cmd, argv, { cwd: root, stdio: ["ignore", "pipe", "pipe"], shell: needShell });
+  return spawn(cmd, argv, {
+    cwd: root,
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: needShell,
+    env: env ? { ...process.env, ...env } : process.env,
+  });
 }
 
 function killChild(child) {
@@ -85,16 +90,6 @@ function cleanup() {
   for (const fn of cleanupFns.reverse()) {
     try { fn(); } catch {}
   }
-}
-
-function ensureLocalDerp() {
-  const exe = path.join(root, ".build", process.platform === "win32" ? "localderp.exe" : "localderp");
-  if (fs.existsSync(exe)) return exe;
-  fs.mkdirSync(path.dirname(exe), { recursive: true });
-  const env = { ...process.env, GOSUMDB: "sum.golang.org" };
-  const r = spawnSync("go", ["build", "-o", exe, "./scripts/e2e/localderp"], { cwd: root, env, stdio: "inherit" });
-  if (r.status !== 0) throw new Error("building localderp failed");
-  return exe;
 }
 
 function wsAccept(key) {
@@ -140,13 +135,13 @@ try {
   const build = spawnSync(process.execPath, ["scripts/build.mjs"], { cwd: root, stdio: "inherit" });
   if (build.status !== 0) throw new Error("build failed");
 
-  // DERP relay.
-  const localderp = spawnCmd(ensureLocalDerp(), []);
+  // Local WebSocket-only DERP relay.
+  const localderp = spawnCmd(process.execPath, ["scripts/localderp.mjs"]);
   cleanupFns.push(() => killChild(localderp));
   let derpOut = "";
   localderp.stdout.on("data", (d) => { derpOut += d; });
   localderp.stderr.on("data", () => {});
-  const derpPorts = await waitFor(async () => {
+  const derpInfo = await waitFor(async () => {
     const line = derpOut.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
     if (!line) return null;
     try { return JSON.parse(line); } catch { return null; }
@@ -261,13 +256,11 @@ try {
   cleanupFns.push(() => target.close());
 
   // Real tailcat server forwarding to the target.
-  const mapURL = `http://127.0.0.1:${derpPorts.httpPort}/server-map.json`;
-  const clientMapURL = `http://127.0.0.1:${derpPorts.httpPort}/client-map.json`;
-  // No --full-address: the browser resolves region 1 from the client DERP map
-  // (plain ws:// relay), since it cannot accept the relay's self-signed TLS cert.
+  const mapURL = derpInfo.serverMapURL;
+  const clientMapURL = derpInfo.clientMapURL;
   const tailcat = spawnCmd(findTailcat(), [
     "serve", "--key=new", `--derpmap-url=${mapURL}`, String(targetPort),
-  ]);
+  ], { TS_DEBUG_USE_DERP_HTTP: "1" });
   cleanupFns.push(() => killChild(tailcat));
   let tailcatErr = "";
   tailcat.stderr.on("data", (d) => { tailcatErr += d; });

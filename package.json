@@ -8,8 +8,7 @@
     "dev": "node scripts/build.mjs && node scripts/serve.mjs",
     "dev:ws": "node scripts/dev-ws.mjs",
     "start": "node scripts/serve.mjs",
-    "deploy": "node scripts/build.mjs && cf deploy",
-    "test:e2e": "node scripts/e2e/browser.mjs"
+    "deploy": "node scripts/build.mjs && cf deploy"
   },
   "devDependencies": {
     "@noble/ciphers": "^2.5.0",

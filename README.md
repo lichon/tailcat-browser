@@ -11,7 +11,7 @@ pnpm start     # http://127.0.0.1:8080
 
 `pnpm dev` builds and starts the server in one step. The server prints its URL on startup; pass `--port` / `--host` to override the defaults (`127.0.0.1:8080`).
 
-`pnpm dev:ws` starts a local DERP relay, a WebSocket test target (`/ws/echo`, `/ws/cookie`, `/ws/ticker` + a browser test page), `tailcat serve`, and the dev server, then opens the target through the dev web app (`--no-open` skips the browser).
+`pnpm dev:ws` starts a local WebSocket-only DERP relay (`scripts/localderp.mjs`), a WebSocket test target (`/ws/echo`, `/ws/cookie`, `/ws/ticker` + a browser test page), `tailcat serve`, and the dev server, then opens the target through the dev web app (`--no-open` skips the browser).
 
 ### Cloudflare Workers deploy
 
@@ -103,14 +103,6 @@ Experimental hybrid post-quantum (ML-KEM-768) addresses (`y` flag in the CBOR ad
 - `web/` is plain HTML/CSS/JS source; `web/tailcat/` uses ES modules bundled at build time.
 - Browsers have no UDP, so tailcat can only use DERP relays there; direct paths are never established. WebRTC media from proxied pages cannot traverse this HTTP proxy.
 
-## Testing
-
-```bash
-pnpm test:e2e
-```
-
-Runs `scripts/e2e/browser.mjs`: starts a local DERP relay (`scripts/e2e/localderp`, Go helper using `tailscale.com/derp/derpserver`), a real `tailcat serve` target, the app server, and headless Chrome (CDP). It checks JS tailcat ping, browsing through the tunnel, target-origin URL rewriting, redirect rewriting, static cache hits (`X-Tailcat-Cache: HIT`), default cache headers, no-store bypass, cookie jar rules, and WebSocket over the tunnel (echo, subprotocols, push/fragmentation/ping-pong, close, handshake cookies). Requires the `tailcat` CLI, Go (to build the local DERP helper if missing), and Chrome/Edge.
-
 ## Layout
 
 | Path | Purpose |
@@ -119,5 +111,6 @@ Runs `scripts/e2e/browser.mjs`: starts a local DERP relay (`scripts/e2e/localder
 | `web/tailcat/` | Pure-JS tailcat client (CBOR, DERP, WireGuard, TCP) |
 | `scripts/build.mjs` | Bundles `web/app.js` and copies static files into `dist/` |
 | `scripts/serve.mjs` | Static server |
-| `scripts/e2e/` | Offline browser e2e (local DERP helper + browser check) |
+| `scripts/localderp.mjs` | Local WS-only DERP relay (no TLS; map endpoints + minimal STUN) for `pnpm dev:ws` |
+| `scripts/dev-ws.mjs` / `scripts/dev-ws-page.html` | WebSocket test target playground (`pnpm dev:ws`) |
 | `worker/` | Cloudflare Worker entry for static assets + `/__derp/sw.js` |
