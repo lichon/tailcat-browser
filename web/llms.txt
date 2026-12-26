@@ -10,7 +10,7 @@ The app is a static page bundled with esbuild (`web/app.js` + `web/tailcat/*` + 
 - Omit the port to default to `8080`.
 - Without a `tc` parameter, the search screen asks for a `tc…:port` address; submitting navigates to `?tc=…`.
 - The **Ping** button tests the address through DERP (meow ping), shows round-trip latency, and then opens the target.
-- Recent connections appear under the search input (stored in `localStorage` under `tailcat-browser-history`, up to 20 entries). Filter by address or page title, click an entry to reopen it, or `×` to remove it.
+- Recent connections appear under the search input (stored in `localStorage` under `tailcat-browser-history`, up to 20 entries). Filter by address or page title, click an entry to ping it, or `×` to remove it.
 - While browsing, the tab title and favicon follow the proxied page; returning to the search screen restores the defaults.
 - The top-left settings gear configures the **DERP map URL** (default `https://tailcat.dev/derpmap.json`, persisted in `localStorage` under `tailcat-browser-config`); `?derp=` overrides it (e.g. `?derp=derp.example/derpmap.json?x=1` defaults to `https://`). A custom map must allow CORS, since the map is fetched directly.
 - `?verbose` enables client logging in the browser console.

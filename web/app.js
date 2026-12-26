@@ -146,7 +146,7 @@ function renderHistory() {
     go.addEventListener("click", () => {
       $("tc-input").value = entry.tc;
       closeHistory();
-      $("search-form").requestSubmit();
+      pingTarget();
     });
 
     const del = document.createElement("button");
