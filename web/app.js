@@ -145,6 +145,7 @@ function renderHistory() {
     go.append(title, addr);
     go.addEventListener("click", () => {
       $("tc-input").value = entry.tc;
+      updateSearchIcon();
       closeHistory();
       pingTarget();
     });
@@ -1256,8 +1257,6 @@ $("ping-btn").addEventListener("click", pingTarget);
 
 function updateSearchIcon() {
   const filled = $("tc-input").value.length > 0;
-  $("search-icon-magnify").toggleAttribute("hidden", filled);
-  $("search-icon-clear").toggleAttribute("hidden", !filled);
   $("search-icon-btn").setAttribute("aria-label", filled ? "Clear input" : "Focus input");
 }
 
@@ -1277,7 +1276,11 @@ $("tc-input").addEventListener("input", () => {
   updateSearchIcon();
 });
 
-$("tc-input").addEventListener("focus", renderHistory);
+$("tc-input").addEventListener("focus", () => {
+  updateSearchIcon();
+  renderHistory();
+});
+$("tc-input").addEventListener("click", renderHistory);
 
 $("search-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1403,6 +1406,7 @@ $("derp-url").addEventListener("change", () => {
 // page from history, sometimes a frame or two after pageshow.
 function restoreAfterHistoryNav() {
   if ($("derp-url").value !== derpURL) $("derp-url").value = derpURL;
+  updateSearchIcon();
   if (!$("search-screen").hidden) {
     $("browse-btn").disabled = false;
     $("ping-btn").disabled = false;
